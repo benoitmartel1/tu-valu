@@ -190,6 +190,28 @@ test("photo matcher supports Loi 25 truncated 1-letter surnames and xxx_nom_pré
     { groupScoped: true },
   );
   assert.equal(tiedHomonyms[0].score, tiedHomonyms[1].score);
+
+  // Compound surnames (012_xx-yyy_Emma): matches second part initial ("Emma C"),
+  // compound DB initials ("Emma C-T"), and partial compound firstname ("Emma-Rose C")
+  const compoundSecondInitial = photoCandidates("Tremblay-Charron_Emma", [
+    { id: "emma-c", firstname: "Emma", lastname: "C" },
+    { id: "julia-e", firstname: "Julia", lastname: "E" },
+  ]);
+  assert.equal(compoundSecondInitial[0].student.id, "emma-c");
+  assert.ok(compoundSecondInitial[0].score >= 85);
+
+  const compoundBothInitials = photoCandidates("Charron-Tremblay_Emma", [
+    { id: "emma-ct", firstname: "Emma", lastname: "C-T" },
+    { id: "emma-c", firstname: "Emma", lastname: "C" },
+  ]);
+  assert.equal(compoundBothInitials[0].student.id, "emma-ct");
+  assert.ok(compoundBothInitials[0].score > compoundBothInitials[1].score);
+
+  const compoundFirstnamePartial = photoCandidates("Tremblay-Charron_Emma", [
+    { id: "emma-rose-c", firstname: "Emma-Rose", lastname: "C" },
+  ]);
+  assert.equal(compoundFirstnamePartial[0].student.id, "emma-rose-c");
+  assert.ok(compoundFirstnamePartial[0].score >= 80);
 });
 test("balanced ability teams use serpentine assignment without losing unrated students", () => {
   const students = [5, 4, 3, 2, 1, null].map((ability_level, id) => ({

@@ -201,8 +201,8 @@ function formatCandidateStudentMeta(student, contextClassId = null) {
   return [clsName, numLabel].filter(Boolean).join(" · ");
 }
 
-// Get filtered students based on search text (supports group, #classe, firstname, and full surname against Loi 25 initial)
-function getFilteredStudents(searchText) {
+// Get filtered students based on search text (prioritizes direct firstname/group/#classe matches and photo's group)
+function getFilteredStudents(searchText, contextClassId = null) {
   if (!searchText || searchText.trim().length < 2) {
     return [];
   }
@@ -215,40 +215,92 @@ function getFilteredStudents(searchText) {
       .trim();
 
   const terms = norm(searchText).split(/\s+/).filter(Boolean);
-  return allStudentsForSearch.value
-    .filter((s) => {
-      const cids = s.class_ids?.length
-        ? s.class_ids
-        : [s.class_id].filter(Boolean);
-      const classNames = cids
-        .map((id) => norm(classes.value.find((c) => c.id === id)?.name))
-        .filter(Boolean);
-      const nums = cids
-        .map((id) =>
-          formatClassNumber(
-            getStudentClassNumber(classNumbersByClassForImport.value, s, id),
-          ),
-        )
-        .filter(Boolean);
-      const first = norm(s.firstname);
-      const last = norm(s.lastname);
-      const custom = norm(s.custom_name);
-      const record = norm(s.record_number);
+  const scored = [];
 
-      return terms.every((term) => {
-        if (first.includes(term) || custom.includes(term) || record.includes(term))
-          return true;
-        if (classNames.some((cn) => cn.includes(term))) return true;
-        if (nums.some((n) => n === term.replace(/^#/, ""))) return true;
-        if (last.length > 1 && last.includes(term)) return true;
-        // Allow typing full surname (e.g. "belanger") to match 1-letter initial ("b")
-        if (last.length === 1 && term.startsWith(last)) return true;
-        return false;
-      });
-    })
-    .map((s) => ({
-      ...s,
-      className: formatCandidateStudentMeta(s),
+  for (const s of allStudentsForSearch.value) {
+    const cids = s.class_ids?.length
+      ? s.class_ids
+      : [s.class_id].filter(Boolean);
+    const classNames = cids
+      .map((id) => norm(classes.value.find((c) => c.id === id)?.name))
+      .filter(Boolean);
+    const nums = cids
+      .map((id) =>
+        formatClassNumber(
+          getStudentClassNumber(classNumbersByClassForImport.value, s, id),
+        ),
+      )
+      .filter(Boolean);
+    const first = norm(s.firstname);
+    const firstWords = first.split(/[^a-z0-9]+/).filter(Boolean);
+    const last = norm(s.lastname);
+    const custom = norm(s.custom_name);
+    const record = norm(s.record_number);
+
+    let totalScore = 0;
+    let usedInitialFallback = false;
+    let allMatched = true;
+
+    for (const term of terms) {
+      const cleanNum = term.replace(/^#/, "");
+      if (first === term || firstWords.some((w) => w.startsWith(term))) {
+        totalScore += first === term ? 120 : 100;
+      } else if (first.includes(term) || custom.includes(term)) {
+        totalScore += 75;
+      } else if (record && record.includes(term)) {
+        totalScore += 90;
+      } else if (last.length > 1 && last.includes(term)) {
+        totalScore += 85;
+      } else if (term.length === 1 && last === term) {
+        totalScore += 85;
+      } else if (classNames.some((cn) => cn === term || cn.includes(term))) {
+        totalScore += 70;
+      } else if (
+        /^\d+$/.test(cleanNum) &&
+        nums.some((n) => parseInt(n, 10) === parseInt(cleanNum, 10))
+      ) {
+        totalScore += 70;
+      } else if (term.length >= 2 && last.length === 1 && term.startsWith(last)) {
+        // Loi 25 fallback when typing a full surname against a 1-letter initial
+        totalScore += 15;
+        usedInitialFallback = true;
+      } else {
+        allMatched = false;
+        break;
+      }
+    }
+
+    if (!allMatched) continue;
+    if (contextClassId && cids.includes(contextClassId)) {
+      totalScore += 40;
+    }
+
+    scored.push({
+      student: s,
+      score: totalScore,
+      usedInitialFallback,
+    });
+  }
+
+  const hasDirectSingleTermMatch =
+    terms.length === 1 && scored.some((item) => !item.usedInitialFallback);
+  const filtered = hasDirectSingleTermMatch
+    ? scored.filter((item) => !item.usedInitialFallback)
+    : scored;
+
+  return filtered
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        String(a.student.firstname || "").localeCompare(
+          String(b.student.firstname || ""),
+          "fr-FR",
+          { sensitivity: "base" },
+        ),
+    )
+    .map(({ student }) => ({
+      ...student,
+      className: formatCandidateStudentMeta(student, contextClassId),
     }));
 }
 
@@ -530,10 +582,16 @@ function stripGroupPrefixLabel(value) {
     .replace(/^(gr|groupe|classe)\.?\s*[-_]?\s*/i, "");
 }
 
+function normalizeNumericGroupCode(value) {
+  const s = stripGroupPrefixLabel(value);
+  return /^\d+$/.test(s) ? String(parseInt(s, 10)) : "";
+}
+
 function findMatchingClassByPrefix(prefix) {
   if (!prefix) return null;
   const clean = String(prefix).trim().toLowerCase();
   const stripped = stripGroupPrefixLabel(clean);
+  const numeric = normalizeNumericGroupCode(clean);
   return (
     classes.value.find(
       (c) => String(c.name).trim().toLowerCase() === clean,
@@ -541,6 +599,11 @@ function findMatchingClassByPrefix(prefix) {
     classes.value.find(
       (c) => stripGroupPrefixLabel(c.name) === stripped && stripped.length > 0,
     ) ||
+    (numeric
+      ? classes.value.find(
+          (c) => normalizeNumericGroupCode(c.name) === numeric,
+        )
+      : null) ||
     null
   );
 }
@@ -710,13 +773,16 @@ async function matchStudentsToPictures() {
           scopedOpts,
         );
       } else if (parsed.type === "unknown-group-name") {
-        // Unknown group prefix (e.g. 102_Nom_Prénom when 102 isn't in DB): don't silently overwrite a homonym in 101
+        // Unlisted group/homeroom prefix (e.g. foyer 012_xx-yyy_Emma.jpg while student is in PE group 402):
+        // match by stripped restFilename across known students when there is a unique unambiguous match.
         const exactRecordMatch = students.find(
           (s) =>
             String(s.record_number || "").trim() === parsed.classIdentifier,
         );
         candidates = photoCandidates(parsed.restFilename, students);
-        studentMatch = exactRecordMatch || null;
+        studentMatch =
+          exactRecordMatch ||
+          findStudentByFilename(parsed.restFilename, students);
       } else {
         candidates = photoCandidates(file.name, students);
         studentMatch = findStudentByFilename(file.name, students);
@@ -726,6 +792,7 @@ async function matchStudentsToPictures() {
         matched.push({
           file,
           student: studentMatch,
+          allCandidates: candidates,
           candidates: candidates.slice(0, 6),
           parsed,
           manualMatch: false,
@@ -734,6 +801,7 @@ async function matchStudentsToPictures() {
         unmatched.push({
           file,
           student: null,
+          allCandidates: candidates,
           candidates: candidates.slice(0, 6),
           parsed,
           manualMatch: false,
@@ -741,26 +809,69 @@ async function matchStudentsToPictures() {
       }
     }
 
-    // Guard against two files in the same batch auto-claiming the exact same student
-    const matchCountsById = new Map();
+    // Resolve collisions when 2+ files provisionally matched the same student
+    // (e.g. 402_Tremblay_Emma -> Emma T, and 402_Tremblay-Charron_Emma -> Emma T before Emma C):
+    // if exactly one colliding file has NO other >=80 candidate, it keeps the student while others re-resolve.
+    const byMatchedStudent = new Map();
     for (const m of matched) {
-      matchCountsById.set(
-        m.student.id,
-        (matchCountsById.get(m.student.id) || 0) + 1,
-      );
+      const list = byMatchedStudent.get(m.student.id) || [];
+      list.push(m);
+      byMatchedStudent.set(m.student.id, list);
     }
-    for (let i = matched.length - 1; i >= 0; i--) {
-      if (matchCountsById.get(matched[i].student.id) > 1) {
-        const colliding = matched.splice(i, 1)[0];
-        colliding.student = null;
-        unmatched.push(colliding);
+    for (const [, group] of byMatchedStudent.entries()) {
+      if (group.length <= 1) continue;
+      const strictlySingleOption = group.filter(
+        (m) => (m.allCandidates || []).filter((c) => c.score >= 80).length === 1,
+      );
+      const keeper =
+        strictlySingleOption.length === 1 ? strictlySingleOption[0] : null;
+      for (const m of group) {
+        if (m === keeper) continue;
+        const idx = matched.indexOf(m);
+        if (idx !== -1) matched.splice(idx, 1);
+        m.student = null;
+        unmatched.push(m);
+      }
+    }
+
+    // Elimination pass: if an unmatched file has a unique unclaimed >=80 top candidate
+    // (such as Emma C after Emma T was claimed above) and no other unmatched file contests it, assign it!
+    const claimedStudentIds = new Set(matched.map((m) => m.student.id));
+    let progress = true;
+    while (progress) {
+      progress = false;
+      const proposals = new Map();
+      for (const item of unmatched) {
+        if (item.student) continue;
+        const avail = (item.allCandidates || item.candidates || []).filter(
+          (c) => !claimedStudentIds.has(c.student.id),
+        );
+        if (
+          avail[0]?.score >= 80 &&
+          avail[0].score > (avail[1]?.score || 0)
+        ) {
+          const sid = avail[0].student.id;
+          const list = proposals.get(sid) || [];
+          list.push({ item, student: avail[0].student });
+          proposals.set(sid, list);
+        }
+      }
+      for (const [sid, list] of proposals.entries()) {
+        if (list.length === 1) {
+          const { item, student } = list[0];
+          item.student = student;
+          matched.push(item);
+          const uIdx = unmatched.indexOf(item);
+          if (uIdx !== -1) unmatched.splice(uIdx, 1);
+          claimedStudentIds.add(sid);
+          progress = true;
+        }
       }
     }
 
     // Second pass: if two homonyms in the SAME group tied (e.g. two "Alex B" in 101:
     // 101_Beaulieu_Alex.jpg and 101_Bouchard_Alex.jpg), and ALL tied files for those
     // students are present in this batch, resolve 1-to-1 using alphabetical surname vs #classe!
-    const claimedStudentIds = new Set(matched.map((m) => m.student.id));
     const tieGroups = new Map();
     for (const item of unmatched) {
       if (item.parsed.type !== "group-name" || !item.parsed.surnamePart) continue;
@@ -822,12 +933,15 @@ async function matchStudentsToPictures() {
 }
 
 function updateManualMatch(index, studentId) {
-  if (studentId) {
+  if (studentId !== "" && studentId != null) {
     // Find the full student object from allStudentsForSearch
-    const student = allStudentsForSearch.value.find((s) => s.id === studentId);
+    const student = allStudentsForSearch.value.find(
+      (s) => String(s.id) === String(studentId),
+    );
     if (student) {
       matchedStudents.value[index].student = student;
       matchedStudents.value[index].manualMatch = true;
+      delete studentSearchFilters.value[index];
       console.log("✅ Manually matched:", student.firstname, student.lastname);
     }
   }
@@ -1261,7 +1375,7 @@ function close() {
                   v-else-if="match.parsed.type === 'unknown-group-name'"
                   class="match-hint"
                 >
-                  Groupe {{ match.parsed.classIdentifier }} (absent) ·
+                  Préfixe {{ match.parsed.classIdentifier }} ·
                   {{ match.parsed.surnamePart }} {{ match.parsed.firstnamePart }}
                 </span>
                 <span
@@ -1280,12 +1394,21 @@ function close() {
                   Nom: {{ match.parsed.name }}
                 </span>
               </div>
-              <div class="match-student-info">
-                <label v-if="!match.student && match.candidates?.length"
-                  >Choisir parmi les correspondances<PopupSelect
+              <div
+                class="match-student-info"
+                :class="{ 'is-unmatched': !match.student }"
+              >
+                <div
+                  v-if="!match.student && match.candidates?.length"
+                  class="match-candidate-picker"
+                >
+                  <PopupSelect
+                    :value="''"
                     @change="updateManualMatch(index, $event.target.value)"
                   >
-                    <option value="">Choisir un élève</option>
+                    <option value="">
+                      Suggestions ({{ match.candidates.length }})…
+                    </option>
                     <option
                       v-for="candidate in match.candidates"
                       :key="candidate.student.id"
@@ -1300,12 +1423,27 @@ function close() {
                         )
                       }}
                     </option>
-                  </PopupSelect></label
-                >
+                  </PopupSelect>
+                </div>
                 <template v-if="match.student">
                   <span class="match-success"
                     >✓ {{ match.student.firstname }}
-                    {{ match.student.lastname }}</span
+                    {{ match.student.lastname }}
+                    <small
+                      v-if="
+                        formatCandidateStudentMeta(
+                          match.student,
+                          match.parsed?.classId,
+                        )
+                      "
+                      class="match-success-meta"
+                      >({{
+                        formatCandidateStudentMeta(
+                          match.student,
+                          match.parsed?.classId,
+                        )
+                      }})</small
+                    ></span
                   >
                   <button
                     class="remove-match-button"
@@ -1326,14 +1464,17 @@ function close() {
                     />
                     <div
                       v-if="
-                        getFilteredStudents(studentSearchFilters[index])
-                          .length > 0
+                        getFilteredStudents(
+                          studentSearchFilters[index],
+                          match.parsed?.classId,
+                        ).length > 0
                       "
                       class="student-search-results"
                     >
                       <div
                         v-for="student in getFilteredStudents(
                           studentSearchFilters[index],
+                          match.parsed?.classId,
                         )"
                         :key="student.id"
                         class="student-search-result-item"
@@ -1507,7 +1648,7 @@ function close() {
   opacity: 0.8;
 }
 .student-import-error {
-  color: #ffb4a2;
+  color: var(--danger);
 }
 .student-import-actions {
   flex: 0 0 auto;
@@ -1517,15 +1658,16 @@ function close() {
   bottom: 0;
   background: var(--surface);
   padding-top: 1rem;
-  border-top: 1px solid #e0e0e0;
+  border-top: 1px solid var(--border-color);
   z-index: 10;
 }
 .student-import-cancel {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-muted);
+  color: var(--text-light);
 }
 .student-import-submit {
-  background: var(--stadium-yellow);
-  color: var(--text-light);
+  background: var(--accent);
+  color: #ffffff;
   font-weight: 700;
 }
 .student-import-submit:disabled,
@@ -1543,6 +1685,14 @@ function close() {
   .student-import-mapping {
     grid-template-columns: 1fr 1fr;
   }
+
+  .match-item {
+    flex-wrap: wrap;
+  }
+
+  .match-student-info.is-unmatched {
+    width: 100%;
+  }
 }
 
 /* Import Type Selection */
@@ -1557,7 +1707,7 @@ function close() {
 
 .import-type-description {
   font-size: 1.1rem;
-  color: #555;
+  color: var(--text-muted);
   text-align: center;
 }
 
@@ -1574,19 +1724,19 @@ function close() {
   align-items: center;
   gap: 0.75rem;
   padding: 2rem 2.5rem;
-  border: 2px solid #e0e0e0;
+  border: 2px solid var(--border-color);
   border-radius: 16px;
-  background: var(--surface);
+  background: var(--surface-muted);
+  color: var(--text-light);
   cursor: pointer;
   transition: all 0.2s;
   min-width: 200px;
 }
 
 .import-type-option:focus-visible {
-  border-color: #4a90d9;
-  background: #e8f0fe;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
   transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(74, 144, 217, 0.2);
 }
 
 .import-type-option span {
@@ -1597,7 +1747,7 @@ function close() {
 
 .import-type-option small {
   font-size: 0.85rem;
-  color: #666;
+  color: var(--text-muted);
   text-align: center;
 }
 
@@ -1614,18 +1764,19 @@ function close() {
 /* File Drop Zone */
 .file-drop-zone {
   position: relative;
-  border: 2px dashed #ccc;
+  border: 2px dashed var(--border-color);
   border-radius: 12px;
   padding: 3rem 2rem;
   text-align: center;
   transition: all 0.2s;
-  background: var(--surface);
+  background: var(--surface-muted);
+  color: var(--text-light);
   flex-shrink: 0;
 }
 
 .file-drop-zone:focus-visible {
-  border-color: #4a90d9;
-  background: #e8f0fe;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
 }
 
 .file-input {
@@ -1641,23 +1792,25 @@ function close() {
   align-items: center;
   gap: 0.5rem;
   pointer-events: none;
+  color: var(--text-light);
 }
 
 .file-drop-label span {
   font-size: 1.1rem;
   font-weight: 600;
-  color: #555;
+  color: var(--text-light);
 }
 
 .file-drop-label small {
   font-size: 0.85rem;
-  color: #888;
+  color: var(--text-muted);
 }
 
 .selected-files-preview {
   margin-top: 1rem;
   padding: 1rem;
-  background: #f0f0f0;
+  background: var(--surface-muted);
+  color: var(--text-light);
   border-radius: 8px;
   overflow: visible;
   max-height: 500px;
@@ -1667,6 +1820,7 @@ function close() {
 .selected-files-preview p {
   font-weight: 600;
   margin-bottom: 0.5rem;
+  color: var(--text-light);
 }
 
 .selected-files-preview ul {
@@ -1674,7 +1828,7 @@ function close() {
   padding: 0;
   margin: 0;
   font-size: 0.9rem;
-  color: #666;
+  color: var(--text-muted);
   display: none; /* Hide text list, show thumbnails instead */
 }
 
@@ -1696,8 +1850,8 @@ function close() {
   gap: 6px;
   padding: 6px;
   background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--border-color) 45%, transparent);
   border-radius: 8px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
   min-width: 0;
 }
 
@@ -1706,12 +1860,12 @@ function close() {
   height: 80px;
   object-fit: cover;
   border-radius: 6px;
-  background: #f0f0f0;
+  background: var(--photo-placeholder-bg);
 }
 
 .thumbnail-name {
   font-size: 0.7rem;
-  color: #666;
+  color: var(--text-muted);
   text-align: center;
   word-break: break-word;
   width: 100%;
@@ -1727,8 +1881,8 @@ function close() {
   height: 80px;
   font-size: 1rem;
   font-weight: 600;
-  color: #666;
-  background: #f0f0f0;
+  color: var(--text-light);
+  background: var(--surface);
   border-radius: 8px;
 }
 
@@ -1736,22 +1890,24 @@ function close() {
 .student-import-select {
   width: 100%;
   padding: 0.75rem 1rem;
-  border: 1.5px solid #ddd;
+  border: 1.5px solid var(--input-border);
   border-radius: 8px;
   font-size: 1rem;
-  background: var(--surface);
+  background: var(--input-surface);
+  color: var(--text-light);
   cursor: pointer;
 }
 
 .student-import-select:focus {
   outline: none;
-  border-color: #4a90d9;
+  border-color: var(--accent);
 }
 
 /* Match List */
 .picture-match-step {
   gap: 0.75rem;
   height: 100vh;
+  padding-bottom: 180px;
 }
 
 .match-list {
@@ -1761,13 +1917,19 @@ function close() {
 }
 
 .match-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 1rem;
   padding: 1rem;
-  border-radius: 8px;
-  background: var(--surface);
-  border: 1px solid #e0e0e0;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1.5px solid var(--border-color);
+  overflow: visible;
+}
+
+.match-item:focus-within {
+  z-index: 30;
 }
 
 .match-thumbnail {
@@ -1776,8 +1938,7 @@ function close() {
   height: 60px;
   border-radius: 6px;
   overflow: hidden;
-  background: var(--surface);
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  background: var(--photo-placeholder-bg);
 }
 
 .match-thumbnail img {
@@ -1787,17 +1948,18 @@ function close() {
 }
 
 .match-item.matched {
-  background: #e8f5e9;
-  border-color: #4caf50;
+  background: color-mix(in srgb, #2ea043 16%, var(--surface));
+  border-color: color-mix(in srgb, #2ea043 60%, var(--border-color));
 }
 
 .match-item.unmatched {
-  background: #fff3e0;
-  border-color: #ff9800;
+  background: color-mix(in srgb, #e38600 15%, var(--surface));
+  border-color: color-mix(in srgb, #e38600 65%, var(--border-color));
 }
 
 .match-file-info {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
@@ -1806,25 +1968,42 @@ function close() {
 .match-filename {
   font-weight: 600;
   color: var(--text-light);
+  overflow-wrap: anywhere;
 }
 
 .match-hint {
   font-size: 0.85rem;
-  color: #666;
+  color: var(--text-muted);
   font-style: italic;
 }
-.match-item {
-  overflow: visible;
-}
+
 .match-student-info {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
+.match-student-info.is-unmatched {
+  flex-direction: column;
+  align-items: stretch;
+  width: min(310px, 48%);
+  flex-shrink: 0;
+  gap: 0.45rem;
+}
+
+.match-candidate-picker :deep(.popup-select) {
+  width: 100%;
+}
+
 .match-success {
-  color: #2e7d32;
-  font-weight: 600;
+  color: color-mix(in srgb, #2ea043 65%, var(--text-light));
+  font-weight: 700;
+}
+
+.match-success-meta {
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-left: 0.25rem;
 }
 
 .remove-match-button {
@@ -1833,15 +2012,15 @@ function close() {
   justify-content: center;
   padding: 0.35rem;
   border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: #c62828;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
   cursor: pointer;
   transition: all 0.15s;
 }
 
 .remove-match-button:focus-visible {
-  background: rgba(198, 40, 40, 0.1);
+  background: color-mix(in srgb, var(--danger) 28%, transparent);
 }
 
 .remove-match-button:active {
@@ -1850,13 +2029,13 @@ function close() {
 
 .match-manual {
   font-size: 0.75rem;
-  color: #666;
+  color: var(--text-muted);
   font-style: italic;
 }
 
 .student-search-select {
   padding: 0.5rem;
-  border: 1.5px solid #ddd;
+  border: 1.5px solid var(--input-border);
   border-radius: 6px;
   font-size: 0.9rem;
   min-width: 200px;
@@ -1866,55 +2045,68 @@ function close() {
 .student-search-container {
   position: relative;
   width: 100%;
-  max-width: 300px;
 }
 
 .student-search-input {
   width: 100%;
   padding: 0.5rem 0.75rem;
-  border: 1.5px solid #ddd;
+  border: 1.5px solid var(--input-border);
   border-radius: 6px;
   font-size: 0.9rem;
   outline: none;
 }
 
 .student-search-input:focus {
-  border-color: #4a90d9;
+  border-color: var(--accent);
 }
 
 .student-search-results {
   position: absolute;
-  top: 100%;
+  top: calc(100% + 6px);
   left: 0;
   right: 0;
-  margin-top: 4px;
-  max-height: 200px;
+  max-height: 220px;
   overflow-y: auto;
-  background: white;
-  border: 1px solid #ddd;
-  border-radius: 6px;
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
-  z-index: 10;
+  background: var(--surface);
+  color: var(--text-light);
+  border: 1.5px solid var(--border-color);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 50;
 }
 
 .student-search-result-item {
-  /* position: absolute; */
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0.5rem 0.75rem;
+  gap: 0.5rem;
+  padding: 0.6rem 0.85rem;
   cursor: pointer;
-  transition: background 0.15s;
+  background: var(--surface);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--border-color) 35%, transparent);
+}
+
+.student-search-result-item:last-child {
+  border-bottom: none;
+}
+
+.student-search-result-item:active,
+.student-search-result-item:focus-visible {
+  background: var(--surface-muted);
 }
 
 .student-search-result-item .student-name {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-light);
 }
 
 .student-search-result-item .student-class {
-  font-size: 0.8rem;
-  color: #666;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Upload Results */
@@ -1932,7 +2124,8 @@ function close() {
 
 .results-summary {
   padding: 1rem;
-  background: #f0f0f0;
+  background: var(--surface-muted);
+  color: var(--text-light);
   border-radius: 8px;
   font-weight: 600;
 }
@@ -1951,18 +2144,19 @@ function close() {
   justify-content: space-between;
   padding: 0.75rem 1rem;
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--surface-muted);
+  color: var(--text-light);
   font-size: 0.9rem;
 }
 
 .result-item.success {
-  background: #e8f5e9;
-  color: #2e7d32;
+  background: color-mix(in srgb, #2ea043 18%, var(--surface));
+  color: color-mix(in srgb, #2ea043 65%, var(--text-light));
 }
 
 .result-item.failed {
-  background: #ffebee;
-  color: #c62828;
+  background: color-mix(in srgb, var(--danger) 18%, var(--surface));
+  color: var(--danger);
 }
 
 .error-text {

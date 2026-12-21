@@ -155,6 +155,8 @@ export function photoCandidates(filename, students, options = {}) {
   const { groupScoped = false } = options;
   const normalize = (v) =>
     String(v || "")
+      .replace(/œ/gi, "oe")
+      .replace(/æ/gi, "ae")
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
@@ -170,14 +172,19 @@ export function photoCandidates(filename, students, options = {}) {
       const record = normalize(student.record_number);
       const firstTokens = first.split(" ").filter(Boolean),
         lastTokens = last.split(" ").filter(Boolean);
-      const isTruncatedInitial =
+      const isSingleInitial =
         lastTokens.length === 1 && lastTokens[0].length === 1;
+      const isCompoundInitials =
+        lastTokens.length >= 2 && lastTokens.every((t) => t.length === 1);
+      const isTruncatedInitial = isSingleInitial || isCompoundInitials;
       const hasFullLast =
         !isTruncatedInitial &&
         lastTokens.length > 0 &&
         lastTokens.every((t) => tokens.includes(t));
       const hasFirst =
         firstTokens.length > 0 && firstTokens.every((t) => tokens.includes(t));
+      const hasPrimaryFirst =
+        firstTokens.length > 0 && tokens.includes(firstTokens[0]);
 
       // Consume each firstname token once so surname=firstname (e.g. Martin_Martin) still keeps its surname token
       const remainingPool = [...tokens];
@@ -186,14 +193,39 @@ export function photoCandidates(filename, students, options = {}) {
         if (idx !== -1) remainingPool.splice(idx, 1);
       }
       const surnameTokens = remainingPool.filter((t) => !/^\d+$/.test(t));
-      const initial = isTruncatedInitial ? lastTokens[0] : "";
-      const hasLeadingInitial =
-        isTruncatedInitial &&
-        surnameTokens.length > 0 &&
-        surnameTokens[0].startsWith(initial);
-      const hasAnyInitial =
-        isTruncatedInitial &&
-        surnameTokens.some((t) => t.startsWith(initial));
+
+      let hasExactCompoundInitials = false;
+      let hasLeadingInitial = false;
+      let hasAnyInitial = false;
+
+      if (isSingleInitial) {
+        const initial = lastTokens[0];
+        hasLeadingInitial =
+          surnameTokens.length > 0 && surnameTokens[0].startsWith(initial);
+        hasAnyInitial = surnameTokens.some((t) => t.startsWith(initial));
+      } else if (isCompoundInitials) {
+        // e.g. DB lastname "C-T" against filename "Charron-Tremblay"
+        hasExactCompoundInitials =
+          surnameTokens.length >= lastTokens.length &&
+          lastTokens.every((init, idx) =>
+            surnameTokens[idx]?.startsWith(init),
+          );
+        const poolCopy = [...surnameTokens];
+        const allPartsMatched = lastTokens.every((init) => {
+          const idx = poolCopy.findIndex((t) => t.startsWith(init));
+          if (idx === -1) return false;
+          poolCopy.splice(idx, 1);
+          return true;
+        });
+        hasLeadingInitial =
+          allPartsMatched ||
+          (surnameTokens.length > 0 &&
+            surnameTokens[0].startsWith(lastTokens[0]));
+        hasAnyInitial = surnameTokens.some((t) =>
+          lastTokens.some((init) => t.startsWith(init)),
+        );
+      }
+
       const firstSpecBonus = Math.min(4, firstTokens.length);
 
       let score = record && tokens.includes(record) ? 120 : 0;
@@ -206,6 +238,8 @@ export function photoCandidates(filename, students, options = {}) {
       )
         score = Math.max(score, 100);
       if (hasFirst && hasFullLast) score = Math.max(score, 100);
+      else if (hasFirst && hasExactCompoundInitials)
+        score = Math.max(score, 95 + firstSpecBonus);
       else if (hasFirst && hasLeadingInitial)
         score = Math.max(score, 90 + firstSpecBonus);
       else if (hasFirst && hasAnyInitial)
@@ -214,6 +248,10 @@ export function photoCandidates(filename, students, options = {}) {
         score = Math.max(score, 82);
       else if (hasFullLast && firstTokens.some((t) => tokens.includes(t)))
         score = Math.max(score, 80);
+      else if (hasPrimaryFirst && (hasExactCompoundInitials || hasLeadingInitial))
+        score = Math.max(score, groupScoped ? 83 : 80);
+      else if (hasPrimaryFirst && hasAnyInitial)
+        score = Math.max(score, groupScoped ? 81 : 80);
       else if (
         firstTokens.some((t) => tokens.includes(t)) &&
         hasLeadingInitial
