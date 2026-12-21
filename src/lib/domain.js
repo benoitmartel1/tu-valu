@@ -151,7 +151,8 @@ export function parseDelimited(text) {
   if (row.some(Boolean)) rows.push(row);
   return rows;
 }
-export function photoCandidates(filename, students) {
+export function photoCandidates(filename, students, options = {}) {
+  const { groupScoped = false } = options;
   const normalize = (v) =>
     String(v || "")
       .normalize("NFD")
@@ -160,7 +161,7 @@ export function photoCandidates(filename, students) {
       .replace(/[^a-z0-9]+/g, " ")
       .trim();
   const name = normalize(filename.replace(/\.[^.]+$/, ""));
-  const tokens = name.split(" "),
+  const tokens = name.split(" ").filter(Boolean),
     compact = tokens.join("");
   return students
     .map((student) => {
@@ -169,22 +170,63 @@ export function photoCandidates(filename, students) {
       const record = normalize(student.record_number);
       const firstTokens = first.split(" ").filter(Boolean),
         lastTokens = last.split(" ").filter(Boolean);
-      const hasLast =
-        lastTokens.length > 0 && lastTokens.every((t) => tokens.includes(t));
+      const isTruncatedInitial =
+        lastTokens.length === 1 && lastTokens[0].length === 1;
+      const hasFullLast =
+        !isTruncatedInitial &&
+        lastTokens.length > 0 &&
+        lastTokens.every((t) => tokens.includes(t));
       const hasFirst =
         firstTokens.length > 0 && firstTokens.every((t) => tokens.includes(t));
+
+      // Consume each firstname token once so surname=firstname (e.g. Martin_Martin) still keeps its surname token
+      const remainingPool = [...tokens];
+      for (const ft of firstTokens) {
+        const idx = remainingPool.indexOf(ft);
+        if (idx !== -1) remainingPool.splice(idx, 1);
+      }
+      const surnameTokens = remainingPool.filter((t) => !/^\d+$/.test(t));
+      const initial = isTruncatedInitial ? lastTokens[0] : "";
+      const hasLeadingInitial =
+        isTruncatedInitial &&
+        surnameTokens.length > 0 &&
+        surnameTokens[0].startsWith(initial);
+      const hasAnyInitial =
+        isTruncatedInitial &&
+        surnameTokens.some((t) => t.startsWith(initial));
+      const firstSpecBonus = Math.min(4, firstTokens.length);
+
       let score = record && tokens.includes(record) ? 120 : 0;
       if (
         first &&
         last &&
+        !isTruncatedInitial &&
         (compact === (first + last).replaceAll(" ", "") ||
           compact === (last + first).replaceAll(" ", ""))
       )
         score = Math.max(score, 100);
-      if (hasFirst && hasLast) score = Math.max(score, 100);
-      else if (hasLast && firstTokens.some((t) => tokens.includes(t)))
+      if (hasFirst && hasFullLast) score = Math.max(score, 100);
+      else if (hasFirst && hasLeadingInitial)
+        score = Math.max(score, 90 + firstSpecBonus);
+      else if (hasFirst && hasAnyInitial)
+        score = Math.max(score, 84 + firstSpecBonus);
+      else if (hasFirst && lastTokens.length === 0 && groupScoped)
+        score = Math.max(score, 82);
+      else if (hasFullLast && firstTokens.some((t) => tokens.includes(t)))
         score = Math.max(score, 80);
-      else if (hasLast || hasFirst) score = Math.max(score, 40);
+      else if (
+        firstTokens.some((t) => tokens.includes(t)) &&
+        hasLeadingInitial
+      )
+        score = Math.max(score, groupScoped ? 80 : 70);
+      else if (
+        hasFirst &&
+        isTruncatedInitial &&
+        surnameTokens.length > 0 &&
+        !hasAnyInitial
+      )
+        score = Math.max(score, 20);
+      else if (hasFullLast || hasFirst) score = Math.max(score, 40);
       return { student, score };
     })
     .filter((candidate) => candidate.score > 0)

@@ -132,6 +132,65 @@ test("photo matcher handles compound names and leaves identical candidates tied"
     120,
   );
 });
+test("photo matcher supports Loi 25 truncated 1-letter surnames and xxx_nom_prénom format", () => {
+  const group101 = [
+    { id: "leila", firstname: "Leïla Aïcha", lastname: "" },
+    { id: "justine-b", firstname: "Justine", lastname: "B" },
+    { id: "justine-t", firstname: "Justine", lastname: "T" },
+    { id: "henri-s", firstname: "Henri", lastname: "S" },
+    { id: "henri-b", firstname: "Henri", lastname: "B" },
+    { id: "martin-m", firstname: "Martin", lastname: "M" },
+    { id: "marie-b", firstname: "Marie", lastname: "B" },
+    { id: "marie-eve-b", firstname: "Marie-Ève", lastname: "B" },
+  ];
+
+  // 1-letter surname initial disambiguates Justine B vs Justine T
+  const justineMatches = photoCandidates("Belanger_Justine", group101, {
+    groupScoped: true,
+  });
+  assert.equal(justineMatches[0].student.id, "justine-b");
+  assert.ok(justineMatches[0].score >= 90);
+  assert.ok(justineMatches[0].score > (justineMatches[1]?.score || 0));
+
+  // Compound hyphenated surname (St-Pierre -> initial S)
+  const henriMatches = photoCandidates("St-Pierre_Henri", group101, {
+    groupScoped: true,
+  });
+  assert.equal(henriMatches[0].student.id, "henri-s");
+  assert.ok(henriMatches[0].score >= 90);
+
+  // Empty DB surname (e.g. Leïla Aïcha) matches within group scope
+  const leilaMatches = photoCandidates("Amrani_Leila_Aicha", group101, {
+    groupScoped: true,
+  });
+  assert.equal(leilaMatches[0].student.id, "leila");
+  assert.ok(leilaMatches[0].score >= 80);
+
+  // Surname identical to firstname (Martin_Martin -> Martin M)
+  const martinMatches = photoCandidates("Martin_Martin", group101, {
+    groupScoped: true,
+  });
+  assert.equal(martinMatches[0].student.id, "martin-m");
+  assert.ok(martinMatches[0].score >= 90);
+
+  // Compound firstname specificity (Marie-Ève B beats Marie B on Belanger_Marie-Eve)
+  const marieEveMatches = photoCandidates("Belanger_Marie-Eve", group101, {
+    groupScoped: true,
+  });
+  assert.equal(marieEveMatches[0].student.id, "marie-eve-b");
+  assert.ok(marieEveMatches[0].score > marieEveMatches[1].score);
+
+  // Two identical truncated homonyms (Alex B vs Alex B) stay tied for #classe batch disambiguation
+  const tiedHomonyms = photoCandidates(
+    "Beaulieu_Alex",
+    [
+      { id: "alex-1", firstname: "Alex", lastname: "B" },
+      { id: "alex-2", firstname: "Alex", lastname: "B" },
+    ],
+    { groupScoped: true },
+  );
+  assert.equal(tiedHomonyms[0].score, tiedHomonyms[1].score);
+});
 test("balanced ability teams use serpentine assignment without losing unrated students", () => {
   const students = [5, 4, 3, 2, 1, null].map((ability_level, id) => ({
     id,

@@ -8,7 +8,13 @@ import {
   FileText,
 } from "@lucide/vue";
 import { preferences } from "../../stores/preferences";
-import { photoCandidates, parseDelimited } from "../../lib/domain";
+import { listProtectedStudents } from "../../stores/protectedStudents";
+import { photoCandidates, parseDelimited, belongsTo } from "../../lib/domain";
+import {
+  computeClassNumbersByClass,
+  formatClassNumber,
+  getStudentClassNumber,
+} from "../../lib/studentOrder";
 import { allRows } from "../../lib/data";
 import { supabase } from "../../supabase";
 import { userId } from "../../stores/auth";
@@ -64,8 +70,8 @@ function longestCommonSubstringLength(first, second) {
   return longest;
 }
 
-function findStudentByFilename(filename, students) {
-  const candidates = photoCandidates(filename, students);
+function findStudentByFilename(filename, students, options = {}) {
+  const candidates = photoCandidates(filename, students, options);
   return candidates[0]?.score >= 80 &&
     candidates[0].score > (candidates[1]?.score || 0)
     ? candidates[0].student
@@ -170,24 +176,79 @@ const dataRows = computed(() => {
   return rows.value.slice(hasHeader ? 1 : 0);
 });
 
-// Get filtered students based on search text
+const classNumbersByClassForImport = ref({});
+
+function formatCandidateStudentMeta(student, contextClassId = null) {
+  const cids = student.class_ids?.length
+    ? student.class_ids
+    : [student.class_id].filter(Boolean);
+  const primaryCid =
+    (contextClassId && cids.includes(contextClassId) ? contextClassId : null) ||
+    cids[0] ||
+    null;
+  const clsName =
+    classes.value.find((c) => c.id === primaryCid)?.name ||
+    cids
+      .map((id) => classes.value.find((c) => c.id === id)?.name)
+      .filter(Boolean)
+      .join(", ");
+  const num = getStudentClassNumber(
+    classNumbersByClassForImport.value,
+    student,
+    primaryCid,
+  );
+  const numLabel = num ? `#${formatClassNumber(num)}` : student.record_number || "";
+  return [clsName, numLabel].filter(Boolean).join(" · ");
+}
+
+// Get filtered students based on search text (supports group, #classe, firstname, and full surname against Loi 25 initial)
 function getFilteredStudents(searchText) {
-  // Only show results if at least 2 characters
   if (!searchText || searchText.trim().length < 2) {
     return [];
   }
 
-  const search = searchText.toLowerCase().trim();
+  const norm = (v) =>
+    String(v || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
+
+  const terms = norm(searchText).split(/\s+/).filter(Boolean);
   return allStudentsForSearch.value
-    .filter(
-      (s) =>
-        s.firstname.toLowerCase().includes(search) ||
-        s.lastname.toLowerCase().includes(search) ||
-        `${s.firstname} ${s.lastname}`.toLowerCase().includes(search),
-    )
+    .filter((s) => {
+      const cids = s.class_ids?.length
+        ? s.class_ids
+        : [s.class_id].filter(Boolean);
+      const classNames = cids
+        .map((id) => norm(classes.value.find((c) => c.id === id)?.name))
+        .filter(Boolean);
+      const nums = cids
+        .map((id) =>
+          formatClassNumber(
+            getStudentClassNumber(classNumbersByClassForImport.value, s, id),
+          ),
+        )
+        .filter(Boolean);
+      const first = norm(s.firstname);
+      const last = norm(s.lastname);
+      const custom = norm(s.custom_name);
+      const record = norm(s.record_number);
+
+      return terms.every((term) => {
+        if (first.includes(term) || custom.includes(term) || record.includes(term))
+          return true;
+        if (classNames.some((cn) => cn.includes(term))) return true;
+        if (nums.some((n) => n === term.replace(/^#/, ""))) return true;
+        if (last.length > 1 && last.includes(term)) return true;
+        // Allow typing full surname (e.g. "belanger") to match 1-letter initial ("b")
+        if (last.length === 1 && term.startsWith(last)) return true;
+        return false;
+      });
+    })
     .map((s) => ({
       ...s,
-      className: classes.value.find((c) => c.id === s.class_id)?.name || "",
+      className: formatCandidateStudentMeta(s),
     }));
 }
 
@@ -462,84 +523,110 @@ function getFilePreview(file) {
   return filePreviews.get(file);
 }
 
+function stripGroupPrefixLabel(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(gr|groupe|classe)\.?\s*[-_]?\s*/i, "");
+}
+
+function findMatchingClassByPrefix(prefix) {
+  if (!prefix) return null;
+  const clean = String(prefix).trim().toLowerCase();
+  const stripped = stripGroupPrefixLabel(clean);
+  return (
+    classes.value.find(
+      (c) => String(c.name).trim().toLowerCase() === clean,
+    ) ||
+    classes.value.find(
+      (c) => stripGroupPrefixLabel(c.name) === stripped && stripped.length > 0,
+    ) ||
+    null
+  );
+}
+
 function parseFilename(filename) {
-  const nameWithoutExt = filename.replace(/\.[^/.]+$/, "");
+  const nameWithoutExt = filename.replace(/\.[^/.]+$/, "").trim();
 
-  console.log("  📝 Parsing filename:", nameWithoutExt);
-
-  // Try format: "XXX-NN" or "XXX-0NN" (class-studentNumber) - strip leading zeros
-  const classNumberMatch = nameWithoutExt.match(/^(\d+)-0*(\d+)$/);
-  if (classNumberMatch) {
-    const parsed = {
+  // 1. Try format: "XXX-NN", "XXX_NN", "XXX-0NN" (group + #classe)
+  const classNumberMatch = nameWithoutExt.match(/^([a-zA-Z0-9-]+)[-_]0*(\d+)$/);
+  if (classNumberMatch && findMatchingClassByPrefix(classNumberMatch[1])) {
+    const cls = findMatchingClassByPrefix(classNumberMatch[1]);
+    return {
       type: "class-number",
-      classIdentifier: classNumberMatch[1],
-      studentNumber: String(parseInt(classNumberMatch[2])), // Strip leading zeros
+      classIdentifier: cls.name,
+      classId: cls.id,
+      studentNumber: String(parseInt(classNumberMatch[2], 10)),
     };
-    console.log("  → Parsed as class-number:", parsed);
-    return parsed;
   }
 
-  // Try format with comma: "Lastname, Firstname" or "Firstname, Lastname"
+  // 2. Try format: "xxx_nom_prénom" (where xxx matches a group name like 101)
+  const underscoreParts = nameWithoutExt
+    .split("_")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (underscoreParts.length >= 2) {
+    const cls = findMatchingClassByPrefix(underscoreParts[0]);
+    if (cls) {
+      const restName = underscoreParts.slice(1).join("_");
+      return {
+        type: "group-name",
+        classIdentifier: cls.name,
+        classId: cls.id,
+        surnamePart: underscoreParts[1] || "",
+        firstnamePart:
+          underscoreParts.length >= 3
+            ? underscoreParts.slice(2).join(" ")
+            : "",
+        restFilename: restName,
+      };
+    }
+    if (
+      underscoreParts.length >= 3 &&
+      /^\d{2,4}$/.test(underscoreParts[0]) &&
+      classes.value.length > 0
+    ) {
+      return {
+        type: "unknown-group-name",
+        classIdentifier: underscoreParts[0],
+        surnamePart: underscoreParts[1] || "",
+        firstnamePart: underscoreParts.slice(2).join(" "),
+        restFilename: underscoreParts.slice(1).join("_"),
+      };
+    }
+  }
+
+  // 3. Try format with comma: "Lastname, Firstname" or "Firstname, Lastname"
   if (nameWithoutExt.includes(",")) {
     const parts = nameWithoutExt
       .split(",")
       .map((p) => p.trim())
       .filter(Boolean);
     if (parts.length === 2) {
-      const parsed = {
+      return {
         type: "comma-name",
         part1: parts[0],
         part2: parts[1],
       };
-      console.log("  → Parsed as comma-name:", parsed);
-      return parsed;
     }
   }
 
-  // Try format: "Lastname_Firstname" or "Firstname_Lastname" or other separators
+  // 4. Try format: "Lastname_Firstname" or "Firstname_Lastname" or other separators
   const parts = nameWithoutExt.split(/[_\s-]+/).filter(Boolean);
-  if (parts.length === 2) {
-    const parsed = {
+  if (parts.length >= 2) {
+    return {
       type: "name",
       part1: parts[0],
-      part2: parts[1],
+      part2: parts.slice(1).join(" "),
     };
-    console.log("  → Parsed as two-part name:", parsed);
-    return parsed;
   } else if (parts.length === 1) {
-    // Could be either firstname or lastname - we'll try both
-    const parsed = {
+    return {
       type: "single-name",
       name: parts[0],
     };
-    console.log("  → Parsed as single-name:", parsed);
-    return parsed;
   }
 
-  const parsed = { type: "unknown", raw: nameWithoutExt };
-  console.log("  → Parsed as unknown:", parsed);
-  return parsed;
-  const m = str1.length;
-  const n = str2.length;
-  const dp = Array(m + 1)
-    .fill(null)
-    .map(() => Array(n + 1).fill(0));
-
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
-
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost =
-        str1[i - 1].toLowerCase() === str2[j - 1].toLowerCase() ? 0 : 1;
-      dp[i][j] = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost,
-      );
-    }
-  }
-  return dp[m][n];
+  return { type: "unknown", raw: nameWithoutExt };
 }
 
 async function matchStudentsToPictures() {
@@ -553,85 +640,97 @@ async function matchStudentsToPictures() {
       "files",
     );
 
-    const students = await allRows(() =>
-      supabase.from("tu_students").select("*").order("id"),
+    if (classes.value.length === 0) {
+      await loadClasses();
+    }
+
+    const [rawStudents, memberships, protectedList] = await Promise.all([
+      allRows(() => supabase.from("tu_students").select("*").order("id")),
+      allRows(() =>
+        supabase
+          .from("tu_student_classes")
+          .select("*")
+          .order("student_id")
+          .order("class_id"),
+      ),
+      listProtectedStudents().catch(() => null),
+    ]);
+
+    const surnameOrderById = new Map(
+      (protectedList || []).map((p) => [p.id, p.surname_order]),
     );
-    const memberships = await allRows(() =>
-      supabase
-        .from("tu_student_classes")
-        .select("*")
-        .order("student_id")
-        .order("class_id"),
-    );
-    // Store all students for search
-    allStudentsForSearch.value = students || [];
+    const students = (rawStudents || []).map((s) => ({
+      ...s,
+      surname_order: surnameOrderById.get(s.id) ?? s.surname_order,
+      class_ids: memberships
+        .filter((m) => m.student_id === s.id)
+        .map((m) => m.class_id),
+      class_numbers: Object.fromEntries(
+        memberships
+          .filter((m) => m.student_id === s.id)
+          .map((m) => [m.class_id, m.student_number]),
+      ),
+    }));
+
+    const classNumMap = computeClassNumbersByClass(students, classes.value);
+    classNumbersByClassForImport.value = classNumMap;
+    allStudentsForSearch.value = students;
 
     const matched = [];
     const unmatched = [];
 
     for (const file of selectedFiles.value) {
       const parsed = parseFilename(file.name);
-      console.log("📄 Processing file:", file.name, "→ Parsed as:", parsed);
 
       let studentMatch = null;
-      let candidates = photoCandidates(file.name, students);
+      let candidates = [];
 
       if (parsed.type === "class-number") {
-        console.log(
-          "  → Trying class-number match (stripped):",
-          parsed.classIdentifier + "-" + parsed.studentNumber,
-        );
-        const matchingClass = classes.value.find(
-          (c) => String(c.name) === parsed.classIdentifier,
-        );
-        const numberMatches = students.filter(
-          (s) =>
-            matchingClass &&
-            memberships.some(
-              (m) =>
-                m.class_id === matchingClass.id &&
-                m.student_id === s.id &&
-                String(
-                  parseInt(
-                    m.student_number ||
-                      (s.class_id === m.class_id ? s.student_number : null),
-                  ),
-                ) === parsed.studentNumber,
-            ),
-        );
+        const classPool = students.filter((s) => belongsTo(s, parsed.classId));
+        const targetNum = parseInt(parsed.studentNumber, 10);
+        const numberMatches = classPool.filter((s) => {
+          const explicitRaw =
+            s.class_numbers?.[parsed.classId] ??
+            (s.class_id === parsed.classId ? s.student_number : null);
+          const explicitNum = parseInt(explicitRaw, 10);
+          if (Number.isFinite(explicitNum)) return explicitNum === targetNum;
+          return classNumMap[parsed.classId]?.[s.id] === targetNum;
+        });
         candidates = numberMatches.map((student) => ({ student, score: 100 }));
         studentMatch = numberMatches.length === 1 ? numberMatches[0] : null;
-        if (studentMatch) {
-          console.log(
-            "  ✅ Found match by student number:",
-            studentMatch.firstname,
-            studentMatch.lastname,
-          );
-        } else {
-          console.log("  ❌ No match found by student number");
-        }
+      } else if (parsed.type === "group-name") {
+        // Format xxx_nom_prénom.jpg → restrict matching strictly to group xxx!
+        const classPool = students.filter((s) => belongsTo(s, parsed.classId));
+        const pool = classPool.length > 0 ? classPool : students;
+        const scopedOpts = { groupScoped: classPool.length > 0 };
+        candidates = photoCandidates(parsed.restFilename, pool, scopedOpts);
+        studentMatch = findStudentByFilename(
+          parsed.restFilename,
+          pool,
+          scopedOpts,
+        );
+      } else if (parsed.type === "unknown-group-name") {
+        // Unknown group prefix (e.g. 102_Nom_Prénom when 102 isn't in DB): don't silently overwrite a homonym in 101
+        const exactRecordMatch = students.find(
+          (s) =>
+            String(s.record_number || "").trim() === parsed.classIdentifier,
+        );
+        candidates = photoCandidates(parsed.restFilename, students);
+        studentMatch = exactRecordMatch || null;
       } else {
+        candidates = photoCandidates(file.name, students);
         studentMatch = findStudentByFilename(file.name, students);
-        if (studentMatch) {
-          console.log(
-            "  ✅ Found unique name match:",
-            studentMatch.firstname,
-            studentMatch.lastname,
-          );
-        } else {
-          console.log("  ❌ No unique name match found");
-        }
       }
 
       if (studentMatch) {
         matched.push({
           file,
           student: studentMatch,
+          candidates: candidates.slice(0, 6),
           parsed,
           manualMatch: false,
         });
       } else {
-        console.log("  ➕ Added to unmatched list");
         unmatched.push({
           file,
           student: null,
@@ -642,14 +741,77 @@ async function matchStudentsToPictures() {
       }
     }
 
-    console.log(
-      "📊 Matching complete:",
-      matched.length,
-      "matched,",
-      unmatched.length,
-      "unmatched",
+    // Guard against two files in the same batch auto-claiming the exact same student
+    const matchCountsById = new Map();
+    for (const m of matched) {
+      matchCountsById.set(
+        m.student.id,
+        (matchCountsById.get(m.student.id) || 0) + 1,
+      );
+    }
+    for (let i = matched.length - 1; i >= 0; i--) {
+      if (matchCountsById.get(matched[i].student.id) > 1) {
+        const colliding = matched.splice(i, 1)[0];
+        colliding.student = null;
+        unmatched.push(colliding);
+      }
+    }
+
+    // Second pass: if two homonyms in the SAME group tied (e.g. two "Alex B" in 101:
+    // 101_Beaulieu_Alex.jpg and 101_Bouchard_Alex.jpg), and ALL tied files for those
+    // students are present in this batch, resolve 1-to-1 using alphabetical surname vs #classe!
+    const claimedStudentIds = new Set(matched.map((m) => m.student.id));
+    const tieGroups = new Map();
+    for (const item of unmatched) {
+      if (item.parsed.type !== "group-name" || !item.parsed.surnamePart) continue;
+      const topScore = item.candidates?.[0]?.score || 0;
+      if (topScore < 80) continue;
+      const tiedTop = item.candidates
+        .filter((c) => c.score === topScore && !claimedStudentIds.has(c.student.id))
+        .map((c) => c.student);
+      if (tiedTop.length < 2) continue;
+      const sortedIds = tiedTop
+        .map((s) => s.id)
+        .sort()
+        .join(",");
+      const key = `${item.parsed.classId}::${sortedIds}`;
+      if (!tieGroups.has(key)) {
+        tieGroups.set(key, {
+          classId: item.parsed.classId,
+          students: tiedTop,
+          items: [],
+        });
+      }
+      tieGroups.get(key).items.push(item);
+    }
+
+    const resolvedFromUnmatched = new Set();
+    for (const group of tieGroups.values()) {
+      if (group.items.length === group.students.length) {
+        const orderedItems = [...group.items].sort((a, b) =>
+          a.parsed.restFilename.localeCompare(b.parsed.restFilename, "fr-FR", {
+            sensitivity: "base",
+          }),
+        );
+        const orderedStudents = [...group.students].sort(
+          (a, b) =>
+            (classNumMap[group.classId]?.[a.id] ?? 9999) -
+            (classNumMap[group.classId]?.[b.id] ?? 9999),
+        );
+        orderedItems.forEach((item, idx) => {
+          item.student = orderedStudents[idx];
+          matched.push(item);
+          resolvedFromUnmatched.add(item);
+          claimedStudentIds.add(orderedStudents[idx].id);
+        });
+      }
+    }
+
+    const remainingUnmatched = unmatched.filter(
+      (item) => !resolvedFromUnmatched.has(item),
     );
-    matchedStudents.value = [...matched, ...unmatched];
+
+    matchedStudents.value = [...matched, ...remainingUnmatched];
     pictureStep.value = "match";
   } catch (err) {
     console.error("Failed to match students:", err);
@@ -1032,7 +1194,7 @@ function close() {
             <label for="picture-files" class="file-drop-label">
               <ImageIcon :size="48" />
               <span>Cliquez ou glissez-déposez les fichiers ici</span>
-              <small>JPG et PNG uniquement</small>
+              <small>JPG et PNG (ex. 101_Nom_Prénom.jpg)</small>
             </label>
           </div>
           <div v-if="selectedFiles.length > 0" class="selected-files-preview">
@@ -1084,9 +1246,23 @@ function close() {
                   v-if="match.parsed.type === 'class-number'"
                   class="match-hint"
                 >
-                  Format: Classe {{ match.parsed.classIdentifier }}-{{
+                  Groupe {{ match.parsed.classIdentifier }} · #{{
                     match.parsed.studentNumber
                   }}
+                </span>
+                <span
+                  v-else-if="match.parsed.type === 'group-name'"
+                  class="match-hint"
+                >
+                  Groupe {{ match.parsed.classIdentifier }} ·
+                  {{ match.parsed.surnamePart }} {{ match.parsed.firstnamePart }}
+                </span>
+                <span
+                  v-else-if="match.parsed.type === 'unknown-group-name'"
+                  class="match-hint"
+                >
+                  Groupe {{ match.parsed.classIdentifier }} (absent) ·
+                  {{ match.parsed.surnamePart }} {{ match.parsed.firstnamePart }}
                 </span>
                 <span
                   v-else-if="
@@ -1118,14 +1294,10 @@ function close() {
                       {{ candidate.student.firstname }}
                       {{ candidate.student.lastname }} ·
                       {{
-                        candidate.student.record_number ||
-                        candidate.student.student_number ||
-                        "Sans numéro"
-                      }}
-                      ·
-                      {{
-                        classes.find((c) => c.id === candidate.student.class_id)
-                          ?.name
+                        formatCandidateStudentMeta(
+                          candidate.student,
+                          match.parsed?.classId,
+                        )
                       }}
                     </option>
                   </PopupSelect></label
