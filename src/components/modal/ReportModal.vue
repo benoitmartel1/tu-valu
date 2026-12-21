@@ -9,6 +9,11 @@ import {
   fullName,
   numericGrade,
 } from "../../lib/domain";
+import {
+  compareStudents,
+  formatClassNumber,
+  getStudentClassNumber,
+} from "../../lib/studentOrder";
 import { supabase } from "../../supabase";
 import { reportPercentage, reportGradeLabel, reportEventLabel } from "../../lib/reportGrades";
 import { useUserFilter } from "../../stores/userFilters";
@@ -23,9 +28,13 @@ const props = defineProps({
   teams: { type: Array, default: () => [] },
   studentTeamMap: { type: Object, default: () => ({}) },
   userId: { type: [String, Number], required: true },
+  classNumbersByClass: { type: Object, default: () => ({}) },
+  sortBy: { type: String, default: "classNumber" },
+  teamsActive: { type: Boolean, default: false },
+  sortContext: { type: Object, default: () => ({ sortBy: "classNumber" }) },
 });
 
-const emit = defineEmits(["close"]);
+const emit = defineEmits(["close", "update:sortBy"]);
 
 // ── Internal state ──────────────────────────────────────
 const reportLoading = ref(false);
@@ -145,9 +154,30 @@ const studentClassMap = computed(() => {
 });
 
 const studentMenuOpen = ref(false);
-const nameSort = ref("firstname");
 const groupByClass = ref(true);
 const skillSort = ref(null);
+
+const reportSortOptions = computed(() => {
+  const opts = [
+    { value: "classNumber", label: "# classe" },
+    { value: "firstname", label: "Prénom" },
+    { value: "lastname", label: "Nom" },
+    { value: "ability", label: "Niveau d’habileté" },
+  ];
+  if (props.teamsActive && props.teams.length > 0) {
+    opts.push({ value: "team", label: "Équipe" });
+  }
+  return opts;
+});
+
+function rowClassNumber(student, classId = null) {
+  return getStudentClassNumber(
+    props.classNumbersByClass,
+    student,
+    classId && classId !== "all" ? classId : studentClassMap.value[student?.id],
+    props.checkedClassIds,
+  );
+}
 
 function cycleSkillSort(skillId) {
   studentMenuOpen.value = false;
@@ -157,15 +187,21 @@ function cycleSkillSort(skillId) {
     : current.direction === "ascending"
       ? { skillId, direction: "descending" }
       : null;
-  nameSort.value = "none";
 }
 
 function setNameSort(value) {
-  nameSort.value = value;
   skillSort.value = null;
+  emit("update:sortBy", value);
 }
 
-function compareReportStudents(a, b) {
+function compareReportStudents(a, b, contextClassId = null) {
+  const ctx = {
+    ...props.sortContext,
+    sortBy: props.sortBy,
+    classNumbersByClass: props.classNumbersByClass,
+    contextClassId: contextClassId && contextClassId !== "all" ? contextClassId : null,
+    checkedClassIds: props.checkedClassIds,
+  };
   if (skillSort.value) {
     const { skillId, direction } = skillSort.value;
     const numericValue = (student) => {
@@ -178,25 +214,31 @@ function compareReportStudents(a, b) {
     };
     const av = numericValue(a);
     const bv = numericValue(b);
-    if (av === null || bv === null) return av === bv ? 0 : av === null ? 1 : -1;
-    return (av - bv) * (direction === "ascending" ? 1 : -1);
+    if (av === null || bv === null) {
+      return av === bv ? compareStudents(a, b, ctx) : av === null ? 1 : -1;
+    }
+    const diff = (av - bv) * (direction === "ascending" ? 1 : -1);
+    return diff !== 0 ? diff : compareStudents(a, b, ctx);
   }
-  if (nameSort.value === "none") return 0;
-  const field = nameSort.value;
-  const other = field === "firstname" ? "lastname" : "firstname";
-  return (a[field] || "").localeCompare(b[field] || "", "fr-FR", { sensitivity: "base", numeric: true }) ||
-    (a[other] || "").localeCompare(b[other] || "", "fr-FR", { sensitivity: "base", numeric: true });
+  return compareStudents(a, b, ctx);
 }
 
-// Stable sorting restores the loaded order when no sort is selected.
+// Stable sorting applies the shared sort preference within each class.
 const reportStudentsByClass = computed(() => {
   if (!reportData.value) return [];
   if (!groupByClass.value) {
-    return [{ classId: "all", students: [...filteredReportStudents.value].sort(compareReportStudents) }];
+    return [
+      {
+        classId: "all",
+        students: [...filteredReportStudents.value].sort((a, b) =>
+          compareReportStudents(a, b, null),
+        ),
+      },
+    ];
   }
   const groups = {};
   for (const s of filteredReportStudents.value) {
-    const classId = s.class_id ?? studentClassMap.value[s.id];
+    const classId = studentClassMap.value[s.id] ?? s.class_id;
     if (!groups[classId]) {
       const cls = props.classes.find((c) => c.id === classId);
       groups[classId] = {
@@ -208,12 +250,18 @@ const reportStudentsByClass = computed(() => {
     groups[classId].students.push(s);
   }
   // Apply the selected sort within each class.
-  return Object.values(groups).sort((a, b) =>
-    String(a.className).localeCompare(String(b.className), "fr-FR", { numeric: true }),
-  ).map((group) => ({
-    ...group,
-    students: group.students.sort(compareReportStudents),
-  }));
+  return Object.values(groups)
+    .sort((a, b) =>
+      String(a.className).localeCompare(String(b.className), "fr-FR", {
+        numeric: true,
+      }),
+    )
+    .map((group) => ({
+      ...group,
+      students: [...group.students].sort((a, b) =>
+        compareReportStudents(a, b, group.classId),
+      ),
+    }));
 });
 
 // ── Load report data ────────────────────────────────────
@@ -613,7 +661,10 @@ function studentColumns(s) {
 }
 function exportLatestReport() {
   if (!reportData.value || reportLoading.value) return;
-  const { students, skills } = reportData.value;
+  const { skills } = reportData.value;
+  const orderedStudents = reportStudentsByClass.value.flatMap(
+    (g) => g.students,
+  );
   downloadCsv(
     "sommaire",
     csvText([
@@ -624,7 +675,7 @@ function exportLatestReport() {
           `${sk.name} — Moyenne`,
         ]),
       ],
-      ...students.map((s) => [
+      ...orderedStudents.map((s) => [
         ...studentColumns(s),
         ...skills.flatMap((sk) => [
           studentSkillLast(s.id, sk.id) ?? "",
@@ -778,6 +829,13 @@ defineExpose({
                 </details>
                 <!-- Student name header -->
                 <div class="report-student-name">
+                  <span
+                    v-if="rowClassNumber(reportSelectedStudent)"
+                    class="student-class-num"
+                    >{{
+                      formatClassNumber(rowClassNumber(reportSelectedStudent))
+                    }}</span
+                  >
                   {{ formatStudentFullName(reportSelectedStudent) }}
                 </div>
 
@@ -1055,7 +1113,7 @@ defineExpose({
                     </colgroup>
                     <thead ref="reportTableHeader">
                       <tr>
-                        <th class="report-th-student" :aria-sort="!skillSort && nameSort !== 'none' ? 'ascending' : 'none'">
+                        <th class="report-th-student" :aria-sort="!skillSort ? 'ascending' : 'none'">
                           <button class="report-header-button" :aria-expanded="studentMenuOpen" @click="studentMenuOpen = !studentMenuOpen">
                             Élève <span aria-hidden="true">⌄</span>
                           </button>
@@ -1067,8 +1125,8 @@ defineExpose({
                   <div class="report-student-menu" role="group" aria-label="Options des élèves">
                     <fieldset>
                       <legend>Trier par</legend>
-                      <label v-for="option in [{ value: 'firstname', label: 'Prénom' }, { value: 'lastname', label: 'Nom de famille' }, { value: 'none', label: 'Aucun tri' }]" :key="option.value">
-                        <input type="radio" name="report-name-sort" :checked="nameSort === option.value && !skillSort" @change="setNameSort(option.value)" />
+                      <label v-for="option in reportSortOptions" :key="option.value">
+                        <input type="radio" name="report-name-sort" :checked="sortBy === option.value && !skillSort" @change="setNameSort(option.value)" />
                         {{ option.label }}
                       </label>
                     </fieldset>
@@ -1104,6 +1162,15 @@ defineExpose({
                             class="report-td-student report-td-student--clickable"
                             @click="reportSelectedStudentId = student.id"
                           >
+                            <span
+                              v-if="rowClassNumber(student, group.classId)"
+                              class="student-class-num"
+                              >{{
+                                formatClassNumber(
+                                  rowClassNumber(student, group.classId),
+                                )
+                              }}</span
+                            >
                             {{ formatStudentFullName(student) }}
                           </td>
                           <td

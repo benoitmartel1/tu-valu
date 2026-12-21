@@ -4,12 +4,24 @@ import TeamSetup from "../TeamSetup.vue";
 
 const props = defineProps({
   currentStudents: { type: Array, required: true },
+  allStudents: { type: Array, default: () => [] },
+  classes: { type: Array, default: () => [] },
+  checkedClassIds: { type: Set, default: () => new Set() },
+  activeEvalTitle: { type: String, default: "" },
+  teamInventory: { type: Array, default: () => [] },
+  activeBatchId: { type: String, default: null },
+  teamsActive: { type: Boolean, default: false },
+  sortContext: { type: Object, default: () => ({ sortBy: "classNumber" }) },
 });
 
-const emit = defineEmits(["close", "teams-created"]);
+const emit = defineEmits(["close", "teams-created", "inventory-changed"]);
 
-function onTeamsCreated() {
-  emit("teams-created");
+function onTeamsCreated(batchId) {
+  emit("teams-created", batchId);
+}
+
+function onInventoryChanged(batchId) {
+  emit("inventory-changed", batchId);
 }
 </script>
 
@@ -28,7 +40,16 @@ function onTeamsCreated() {
         </aside>
         <TeamSetup
           :students="currentStudents"
+          :all-students="allStudents"
+          :classes="classes"
+          :checked-class-ids="checkedClassIds"
+          :active-eval-title="activeEvalTitle"
+          :team-inventory="teamInventory"
+          :active-batch-id="activeBatchId"
+          :teams-active="teamsActive"
+          :sort-context="sortContext"
           @done="onTeamsCreated"
+          @inventory-changed="onInventoryChanged"
           @cancel="$emit('close')"
         />
       </div>

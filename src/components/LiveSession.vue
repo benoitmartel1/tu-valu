@@ -30,6 +30,7 @@ import {
   Component,
 } from "@lucide/vue";
 import { preferences } from "../stores/preferences";
+import { listProtectedStudents } from "../stores/protectedStudents";
 import { allRows } from "../lib/data";
 import {
   birthdayInDays,
@@ -40,6 +41,16 @@ import {
   isStudentComplete,
   gradeSnapshot,
 } from "../lib/domain";
+import {
+  computeClassNumbersByClass,
+  normalizeEventScore,
+  compareStudents,
+} from "../lib/studentOrder";
+import {
+  buildTeamInventory,
+  isBatchExpired,
+  deleteTeamBatchFromDb,
+} from "../lib/teamInventory";
 import StudentAvatar from "./StudentAvatar.vue";
 import SpecialRosterPopup from "./popup/SpecialRosterPopup.vue";
 import Birthdays from "./popup/Birthdays.vue";
@@ -105,9 +116,84 @@ const savingEvent = ref(false);
 const activeTeamIds = ref([]);
 const teamBatchId = ref(null);
 const allTeams = ref([]);
-const teamBatches = computed(() => [
-  ...new Set(allTeams.value.map((t) => t.batch_id || "legacy")),
-]);
+const allTeamRelationships = ref([]);
+const teamInventory = computed(
+  () =>
+    buildTeamInventory(
+      allTeams.value,
+      allTeamRelationships.value,
+      allStudents.value,
+      classes.value,
+    ).batches,
+);
+const teamBatches = computed(() => teamInventory.value.map((b) => b.id));
+let restoredSessionForUser = null;
+
+function sessionStorageKey() {
+  return userId.value ? `tu-valu-session:${userId.value}` : null;
+}
+
+function restorePersistedSession() {
+  const key = sessionStorageKey();
+  if (!key || restoredSessionForUser === userId.value) return;
+  restoredSessionForUser = userId.value;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const snap = JSON.parse(raw);
+    if (!snap || typeof snap !== "object") return;
+
+    const validClassIds = new Set(classes.value.map((c) => c.id));
+    const validStudentIds = new Set(allStudents.value.map((s) => s.id));
+    const validEvalIds = new Set(
+      evaluations.value.filter((e) => !e.archived_at).map((e) => e.id),
+    );
+    const validSkillIds = new Set(skills.value.map((sk) => sk.id));
+
+    if (Array.isArray(snap.checkedClassIds)) {
+      checkedClassIds.value = new Set(
+        snap.checkedClassIds.filter((id) => validClassIds.has(id)),
+      );
+    }
+    if (Array.isArray(snap.checkedStudentIds)) {
+      checkedStudentIds.value = new Set(
+        snap.checkedStudentIds.filter((id) => validStudentIds.has(id)),
+      );
+    }
+    if (Array.isArray(snap.excludedStudentIds)) {
+      excludedStudentIds.value = new Set(
+        snap.excludedStudentIds.filter((id) => validStudentIds.has(id)),
+      );
+    }
+    if (Array.isArray(snap.checkedEvalIds)) {
+      checkedEvalIds.value = new Set(
+        snap.checkedEvalIds.filter((id) => validEvalIds.has(id)),
+      );
+    }
+    if (Array.isArray(snap.checkedSkillIds)) {
+      checkedSkillIds.value = new Set(
+        snap.checkedSkillIds.filter((id) => validSkillIds.has(id)),
+      );
+    }
+    if (
+      snap.teamBatchId &&
+      teamInventory.value.some((b) => b.id === snap.teamBatchId)
+    ) {
+      teamBatchId.value = snap.teamBatchId;
+      syncActiveBatchTeams();
+    }
+    if (typeof snap.teamsActive === "boolean") {
+      teamsActive.value = snap.teamsActive && teams.value.length > 0;
+    }
+    if (Array.isArray(snap.activeTeamIds)) {
+      activeTeamIds.value = snap.activeTeamIds.filter((id) =>
+        teams.value.some((t) => t.id === id),
+      );
+    }
+  } catch {
+    /* Ignore malformed storage */
+  }
+}
 function deselectAll() {
   checkedClassIds.value = new Set();
   checkedStudentIds.value = new Set();
@@ -246,6 +332,35 @@ function getStudentTeamColor(studentId) {
   return getTeamColor(teamId);
 }
 
+function getStudentTeamPillStyle(studentId) {
+  if (!teamsActive.value) {
+    return {
+      border: "none",
+      "--pill-base-color": "var(--class-accent)",
+    };
+  }
+  const color = getStudentTeamColor(studentId);
+  if (!color) {
+    return {
+      border: "3px dashed var(--border-color)",
+      "--pill-base-color": "#334155",
+    };
+  }
+  const upper = color.toUpperCase();
+  const isLightColor = upper === "#FFFFFF" || upper === "#FFD700";
+  const isDarkColor = upper === "#000000";
+  const mixPct = isLightColor ? "38%" : "54%";
+  return {
+    border: `4px solid ${color}`,
+    "--pill-base-color": `color-mix(in srgb, ${color} ${mixPct}, #141c24)`,
+    boxShadow: isDarkColor
+      ? "inset 0 0 0 1.5px rgba(255, 255, 255, 0.38)"
+      : isLightColor
+        ? "0 0 0 1px rgba(0, 0, 0, 0.28)"
+        : "none",
+  };
+}
+
 // ── Checkbox selection state ───────────────────────────
 const checkedClassIds = ref(new Set());
 const checkedEvalIds = ref(new Set());
@@ -306,9 +421,37 @@ async function toggleEvalExpand(ev) {
 const allStudents = ref([]); // Single source of truth for all students
 const students = ref([]); // Students currently in active session (for drag-drop)
 const skills = ref([]);
+const sessionEvents = ref([]); // Loaded non-'abs' events for active students & skills
 const counts = ref({}); // { studentId: { skillId: count } } — all events
 const usedLevels = ref({}); // { studentId: { skillId: { level: true } } }
 const levelCounts = ref({}); // { studentId: { skillId: { level: count } } }
+
+const classNumbersByClass = computed(() =>
+  computeClassNumbersByClass(allStudents.value, classes.value),
+);
+
+const classNameMap = computed(() =>
+  Object.fromEntries(classes.value.map((c) => [c.id, c.name])),
+);
+
+const totalSelectedPoolCount = computed(() => {
+  const relevantClassIds = new Set(checkedClassIds.value);
+  for (const sid of checkedStudentIds.value) {
+    const st = allStudents.value.find((s) => s.id === sid);
+    for (const cid of st?.class_ids || [st?.class_id]) {
+      if (cid) relevantClassIds.add(cid);
+    }
+  }
+  if (relevantClassIds.size === 0) return 0;
+  return allStudents.value.filter((s) =>
+    [...relevantClassIds].some((cid) => belongsTo(s, cid)),
+  ).length;
+});
+
+const presentSelectedCount = computed(
+  () =>
+    cohortStudents.value.filter((s) => !hiddenStudents.value.has(s.id)).length,
+);
 
 // ── Reactive computed arrays ─────────────────────────
 // Current students to display (based on selections and team filter)
@@ -388,36 +531,47 @@ async function loadAllData() {
   dataLoading.value = true;
   saveError.value = "";
   try {
-    const [classData, evalData, studentData, memberships, skillData] =
-      await Promise.all([
-        allRows(() =>
-          supabase.from("tu_classes").select("*").order("name").order("id"),
-        ),
-        allRows(() =>
-          supabase
-            .from("tu_evaluations")
-            .select("*")
-            .order("sort_order")
-            .order("id"),
-        ),
-        allRows(() => supabase.from("tu_students").select("*").order("id")),
-        allRows(() =>
-          supabase
-            .from("tu_student_classes")
-            .select("*")
-            .order("student_id")
-            .order("class_id"),
-        ),
-        allRows(() =>
-          supabase.from("tu_skills").select("*").order("name").order("id"),
-        ),
-      ]);
+    const [
+      classData,
+      evalData,
+      studentData,
+      memberships,
+      skillData,
+      protectedStudents,
+    ] = await Promise.all([
+      allRows(() =>
+        supabase.from("tu_classes").select("*").order("name").order("id"),
+      ),
+      allRows(() =>
+        supabase
+          .from("tu_evaluations")
+          .select("*")
+          .order("sort_order")
+          .order("id"),
+      ),
+      allRows(() => supabase.from("tu_students").select("*").order("id")),
+      allRows(() =>
+        supabase
+          .from("tu_student_classes")
+          .select("*")
+          .order("student_id")
+          .order("class_id"),
+      ),
+      allRows(() =>
+        supabase.from("tu_skills").select("*").order("name").order("id"),
+      ),
+      listProtectedStudents().catch(() => null),
+    ]);
     if (request !== dataRequest) return;
+    const surnameOrderById = new Map(
+      (protectedStudents || []).map((p) => [p.id, p.surname_order]),
+    );
     classes.value = classData;
     evaluations.value = evalData;
     skills.value = skillData;
     allStudents.value = studentData.map((s) => ({
       ...s,
+      surname_order: surnameOrderById.get(s.id) ?? s.surname_order,
       class_ids: memberships
         .filter((m) => m.student_id === s.id)
         .map((m) => m.class_id),
@@ -428,6 +582,7 @@ async function loadAllData() {
       ),
     }));
     await loadTeams();
+    restorePersistedSession();
     if (hasEvalSelection.value) await startSession();
     hasLoadedData.value = true;
   } catch (error) {
@@ -438,58 +593,146 @@ async function loadAllData() {
 }
 
 // ── Teams functions ───────────────────────────────────
-async function loadTeams() {
-  allTeams.value = await allRows(() =>
-    supabase
-      .from("tu_teams")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .order("id"),
-  );
+function syncActiveBatchTeams() {
   if (
     !teamBatchId.value ||
-    !allTeams.value.some((t) => (t.batch_id || "legacy") === teamBatchId.value)
-  )
-    teamBatchId.value = allTeams.value[0]?.batch_id || "legacy";
-  teams.value = allTeams.value.filter(
-    (t) => (t.batch_id || "legacy") === teamBatchId.value,
-  );
-  const relationships = teams.value.length
-    ? await allRows(() =>
-        supabase
-          .from("tu_student_teams")
-          .select("*")
-          .in(
-            "team_id",
-            teams.value.map((t) => t.id),
+    !teamInventory.value.some((b) => b.id === teamBatchId.value)
+  ) {
+    // Prefer the most recent batch matching currently checked classes if any
+    const checked = checkedClassIds.value;
+    const matching =
+      checked.size > 0
+        ? teamInventory.value.find((b) =>
+            b.classIds.some((cid) => checked.has(cid)),
           )
-          .order("student_id")
-          .order("team_id"),
-      )
-    : [];
-  studentTeamMap.value = Object.fromEntries(
-    relationships.map((r) => [r.student_id, r.team_id]),
+        : null;
+    teamBatchId.value =
+      matching?.id || teamInventory.value[0]?.id || null;
+  }
+  const activeBatch = teamInventory.value.find(
+    (b) => b.id === teamBatchId.value,
   );
+  teams.value = activeBatch ? activeBatch.teams : [];
+  studentTeamMap.value = activeBatch ? { ...activeBatch.studentTeamMap } : {};
   activeTeamIds.value = activeTeamIds.value.filter((id) =>
     teams.value.some((t) => t.id === id),
   );
+  if (teams.value.length === 0 && teamsActive.value) {
+    teamsActive.value = false;
+  }
 }
+
+async function loadTeams() {
+  const [rawTeams, relationships] = await Promise.all([
+    allRows(() =>
+      supabase
+        .from("tu_teams")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .order("id"),
+    ),
+    allRows(() =>
+      supabase
+        .from("tu_student_teams")
+        .select("*")
+        .order("student_id")
+        .order("team_id"),
+    ),
+  ]);
+
+  const { normalizedTeams, batches } = buildTeamInventory(
+    rawTeams,
+    relationships,
+    allStudents.value,
+    classes.value,
+  );
+
+  // Automatically purge expired ephemeral batches (> 24h and not pinned)
+  const expiredBatches = batches.filter((b) => isBatchExpired(b));
+  if (expiredBatches.length > 0) {
+    const expiredTeamIds = new Set(
+      expiredBatches.flatMap((b) => b.teams.map((t) => t.id)),
+    );
+    allTeams.value = normalizedTeams.filter((t) => !expiredTeamIds.has(t.id));
+    allTeamRelationships.value = relationships.filter(
+      (r) => !expiredTeamIds.has(r.team_id),
+    );
+    Promise.all(
+      expiredBatches.map((b) => deleteTeamBatchFromDb(supabase, b)),
+    ).catch((err) => console.warn("Failed to purge expired ephemeral teams:", err));
+  } else {
+    allTeams.value = normalizedTeams;
+    allTeamRelationships.value = relationships;
+  }
+
+  syncActiveBatchTeams();
+}
+
 watch(teamBatchId, (value, previous) => {
-  if (value && previous)
-    loadTeams().catch((e) => {
-      saveError.value = e.message;
-    });
+  if (value !== previous) {
+    syncActiveBatchTeams();
+  }
 });
+
+// Persist active session & team state across page refreshes
+watch(
+  () => [
+    hasLoadedData.value,
+    userId.value,
+    [...checkedClassIds.value].join(","),
+    [...checkedStudentIds.value].join(","),
+    [...excludedStudentIds.value].join(","),
+    [...checkedEvalIds.value].join(","),
+    [...checkedSkillIds.value].join(","),
+    teamsActive.value,
+    teamBatchId.value,
+    activeTeamIds.value.join(","),
+  ],
+  () => {
+    if (!hasLoadedData.value) return;
+    const key = sessionStorageKey();
+    if (!key) return;
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          checkedClassIds: [...checkedClassIds.value],
+          checkedStudentIds: [...checkedStudentIds.value],
+          excludedStudentIds: [...excludedStudentIds.value],
+          checkedEvalIds: [...checkedEvalIds.value],
+          checkedSkillIds: [...checkedSkillIds.value],
+          teamsActive: teamsActive.value,
+          teamBatchId: teamBatchId.value,
+          activeTeamIds: activeTeamIds.value,
+        }),
+      );
+    } catch {
+      /* Storage full or unavailable */
+    }
+  },
+);
 
 function openTeamModal() {
   toggleModal("teams");
 }
 
-function onTeamsCreated(newTeams) {
-  teamBatchId.value = null;
+async function onTeamsCreated(selectedBatchId) {
+  await loadTeams();
+  if (selectedBatchId) {
+    teamBatchId.value = selectedBatchId;
+    syncActiveBatchTeams();
+  }
+  teamsActive.value = teams.value.length > 0;
   activeModal.value = null;
-  teamsActive.value = true;
-  loadTeams(); // Reload teams from database
+}
+
+async function onTeamInventoryChanged(nextBatchId = null) {
+  await loadTeams();
+  if (nextBatchId && teamInventory.value.some((b) => b.id === nextBatchId)) {
+    teamBatchId.value = nextBatchId;
+    teamsActive.value = true;
+  }
+  syncActiveBatchTeams();
 }
 
 function toggleTeamFilter(teamId) {
@@ -519,9 +762,37 @@ const hoveredAbsent = ref(false); // whether drag is over the absent zone
 // ── Students row filter state ─────────────────────────
 const filterPanelOpen = ref(false);
 const userMenuOpen = ref(false);
-const sortBy = ref("firstname"); // 'firstname' | 'lastname'
-const genderFilter = ref("all"); // 'all' | 'male' | 'female' (data not yet in DB)
+const VALID_SORTS = ["classNumber", "firstname", "lastname", "ability", "team"];
+const rawSavedSort = localStorage.getItem("tu_sort_by");
+const normalizedSavedSort = rawSavedSort === "skill" ? "ability" : rawSavedSort;
+const sortBy = ref(
+  VALID_SORTS.includes(normalizedSavedSort)
+    ? normalizedSavedSort
+    : "classNumber",
+);
+const traceScope = ref(
+  localStorage.getItem("tu_trace_scope") === "today" ? "today" : "all",
+); // 'all' | 'today'
+const genderFilter = ref("all"); // 'all' | 'male' | 'female'
 const showFilterModal = ref(false); // Modal for filters
+
+watch(sortBy, (val) => {
+  try {
+    localStorage.setItem("tu_sort_by", val);
+  } catch {}
+});
+
+watch(traceScope, (val) => {
+  try {
+    localStorage.setItem("tu_trace_scope", val);
+  } catch {}
+});
+
+watch(teamsActive, (active) => {
+  if (!active && sortBy.value === "team") {
+    sortBy.value = "classNumber";
+  }
+});
 
 onMounted(async () => {
   await loadAllData();
@@ -562,6 +833,7 @@ async function startSession() {
   if (!hasStudentSelection.value) {
     ++countRequest;
     countLoading.value = false;
+    sessionEvents.value = [];
     counts.value = {};
     usedLevels.value = {};
     levelCounts.value = {};
@@ -629,10 +901,12 @@ async function startSession() {
       }
     }
 
+    sessionEvents.value = (eventsRes || []).filter((ev) => ev.level !== "abs");
     counts.value = c;
     usedLevels.value = ul;
     levelCounts.value = lc;
   } else {
+    sessionEvents.value = [];
     counts.value = {};
     usedLevels.value = {};
     levelCounts.value = {};
@@ -641,59 +915,72 @@ async function startSession() {
   countLoading.value = false;
 }
 
-// ── Sorted students ───────────────────────────────────
-function compareStudentNames(a, b, field = "firstname") {
-  const firstnames = (a.firstname || "").localeCompare(
-    b.firstname || "",
-    "fr-FR",
+// ── Trace scope & evaluation score maps ───────────────
+function isTodayEvent(iso) {
+  if (!iso) return true;
+  const d = new Date(iso);
+  const now = new Date();
+  return (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
   );
-  const lastnames = (a.lastname || "").localeCompare(b.lastname || "", "fr-FR");
-  return field === "lastname"
-    ? lastnames || firstnames
-    : firstnames || lastnames;
 }
 
-const sortedStudents = computed(() => {
-  const students = [...currentStudents.value];
-
-  if (sortBy.value === "ability") {
-    students.sort(
-      (a, b) =>
-        (b.ability_level ?? -1) - (a.ability_level ?? -1) ||
-        compareStudentNames(a, b),
-    );
-  } else if (sortBy.value === "team" && teamsActive.value) {
-    // Sort by team first, then by firstname within each team
-    students.sort((a, b) => {
-      const teamA = studentTeamMap.value[a.id];
-      const teamB = studentTeamMap.value[b.id];
-
-      // Students without teams go to the end
-      if (!teamA && !teamB) return compareStudentNames(a, b);
-      if (!teamA) return 1;
-      if (!teamB) return -1;
-
-      // Compare team names
-      const teamObjA = teams.value.find((t) => t.id === teamA);
-      const teamObjB = teams.value.find((t) => t.id === teamB);
-      const teamNameA = teamObjA?.name || "";
-      const teamNameB = teamObjB?.name || "";
-
-      const teamCompare = teamNameA.localeCompare(teamNameB, "fr-FR");
-      if (teamCompare !== 0) return teamCompare;
-
-      // Within same team, sort by firstname
-      return compareStudentNames(a, b);
-    });
-  } else {
-    // Sort by actual names independently of display preferences.
-    const field = sortBy.value === "lastname" ? "lastname" : "firstname";
-    students.sort((a, b) => {
-      return compareStudentNames(a, b, field);
-    });
+const scopedStudentCounts = computed(() => {
+  const map = {};
+  const onlyToday = traceScope.value === "today";
+  const activeSkillSet = new Set(currentSkills.value.map((s) => s.id));
+  for (const ev of sessionEvents.value) {
+    if (!activeSkillSet.has(ev.skill_id)) continue;
+    if (onlyToday && !isTodayEvent(ev.created_at)) continue;
+    map[ev.student_id] = (map[ev.student_id] || 0) + 1;
   }
+  return map;
+});
 
-  return students;
+const maxScopedCount = computed(() => {
+  let max = 0;
+  for (const s of cohortStudents.value) {
+    max = Math.max(max, scopedStudentCounts.value[s.id] || 0);
+  }
+  return max;
+});
+
+const studentEvalScoreMap = computed(() => {
+  const skillById = new Map(currentSkills.value.map((sk) => [sk.id, sk]));
+  const sums = {};
+  const cnts = {};
+  for (const ev of sessionEvents.value) {
+    const sk = skillById.get(ev.skill_id);
+    if (!sk) continue;
+    const norm = normalizeEventScore(ev, sk);
+    if (norm == null) continue;
+    sums[ev.student_id] = (sums[ev.student_id] || 0) + norm;
+    cnts[ev.student_id] = (cnts[ev.student_id] || 0) + 1;
+  }
+  const scores = {};
+  for (const id of Object.keys(cnts)) {
+    scores[id] = sums[id] / cnts[id];
+  }
+  return scores;
+});
+
+const sortContext = computed(() => ({
+  sortBy: sortBy.value,
+  classNumbersByClass: classNumbersByClass.value,
+  checkedClassIds: checkedClassIds.value,
+  evalScoreMap: studentEvalScoreMap.value,
+  teamsActive: teamsActive.value,
+  studentTeamMap: studentTeamMap.value,
+  teams: teams.value,
+  classNameMap: classNameMap.value,
+}));
+
+// ── Sorted students ───────────────────────────────────
+const sortedStudents = computed(() => {
+  const ctx = sortContext.value;
+  return [...currentStudents.value].sort((a, b) => compareStudents(a, b, ctx));
 });
 
 // ── Session evaluation stats ──────────────────────────
@@ -748,16 +1035,81 @@ function hasUsedLevel(studentId, skillId, level) {
   return !!usedLevels.value[studentId]?.[skillId]?.[level];
 }
 
-// ── Opacity helper ─────────────────────────────────────
-const studentOpacityMap = computed(() =>
-  Object.fromEntries(cohortStudents.value.map((student) => [
-    student.id,
-    Math.max(0.18, 1 / (1 + studentTotalCount(student.id) * 0.25)),
-  ])),
-);
+// ── Darkening & Pill Scale helpers ────────────────────
+const studentVisualMap = computed(() => {
+  const map = {};
+  const countsMap = scopedStudentCounts.value;
+  const max = maxScopedCount.value;
+  const evalScores = studentEvalScoreMap.value;
 
-function studentOpacity(studentId) {
-  return studentOpacityMap.value[studentId] ?? 1;
+  const hasAnyModulationData = cohortStudents.value.some(
+    (s) =>
+      (countsMap[s.id] || 0) > 0 ||
+      evalScores[s.id] != null ||
+      s.ability_level != null,
+  );
+
+  const MIN_SCALE = 0.7;
+  const MAX_SCALE = 1.25;
+
+  for (const s of cohortStudents.value) {
+    const count = countsMap[s.id] || 0;
+
+    // 1. Pronounced darkening right from the 1st trace
+    let colorKeep = 100;
+    let wrapperOpacity = 1;
+    if (count > 0) {
+      const step = 1 - Math.pow(0.55, count); // 1→0.45, 2→0.70, 3→0.83, 4→0.91
+      const rel = max > 0 ? count / max : 0;
+      const d = Math.min(1, 0.75 * step + 0.25 * rel);
+      colorKeep = Math.max(16, Math.round((1 - d * 0.8) * 100));
+      wrapperOpacity = Number(Math.max(0.32, 1 - d * 0.64).toFixed(3));
+    }
+
+    // 2. Pill scale (~125% max for weak/unassessed → ~70% min for strong & frequently assessed)
+    let scale = 1;
+    if (hasAnyModulationData) {
+      const manualAbility =
+        s.ability_level != null ? (Number(s.ability_level) - 1) / 4 : null;
+      const evalAbility = evalScores[s.id] ?? null;
+      const ability =
+        manualAbility != null && evalAbility != null
+          ? 0.5 * manualAbility + 0.5 * evalAbility
+          : (manualAbility ?? evalAbility ?? 0.2);
+
+      let lessGaze;
+      if (max === 0) {
+        // Before any traces are dropped, modulate solely from manual ability_level if present
+        lessGaze = manualAbility != null ? manualAbility : 0.45;
+      } else {
+        const freq =
+          count === 0
+            ? 0
+            : 0.45 * (count / Math.max(1, max)) +
+              0.55 * Math.min(1, count / 4);
+        lessGaze = Math.max(0, Math.min(1, 0.55 * ability + 0.45 * freq));
+      }
+
+      scale = Number(
+        (MAX_SCALE - lessGaze * (MAX_SCALE - MIN_SCALE)).toFixed(3),
+      );
+    }
+
+    map[s.id] = { colorKeep, wrapperOpacity, scale };
+  }
+  return map;
+});
+
+function studentWrapperOpacity(studentId) {
+  return studentVisualMap.value[studentId]?.wrapperOpacity ?? 1;
+}
+
+function studentColorKeep(studentId) {
+  return `${studentVisualMap.value[studentId]?.colorKeep ?? 100}%`;
+}
+
+function studentPillScale(studentId) {
+  return studentVisualMap.value[studentId]?.scale ?? 1;
 }
 
 // ── Drag-and-drop ─────────────────────────────────────
@@ -1062,9 +1414,12 @@ const evalSelectionSummary = computed(() => {
   return parts.join(" · ");
 });
 
-const selectionSummary = computed(() =>
-  rosterStudents.value.length ? String(rosterStudents.value.length) : "",
-);
+const selectionSummary = computed(() => {
+  const total = totalSelectedPoolCount.value;
+  const present = presentSelectedCount.value;
+  if (total === 0 && present === 0) return "";
+  return `${present}/${total}`;
+});
 
 async function handleClassCheck(cls) {
   const wasChecked = checkedClassIds.value.has(cls.id);
@@ -1116,24 +1471,20 @@ async function handleStudentCheck(classId, student, isSelected) {
 async function handleEvalCheck(ev) {
   const wasChecked = checkedEvalIds.value.has(ev.id);
   const evSkills = getSkillsForEval(ev.id);
+  const nextSkills = new Set(checkedSkillIds.value);
 
   if (wasChecked) {
-    // Unchecking eval — unselect all its skills
     toggleChecked(ev.id, "eval");
-
-    // Remove all skills of this eval from checkedSkillIds
     for (const sk of evSkills) {
-      checkedSkillIds.value.delete(sk.id);
+      nextSkills.delete(sk.id);
     }
   } else {
-    // Checking eval — select all its skills
     toggleChecked(ev.id, "eval");
-
-    // Add all skills of this eval to checkedSkillIds
     for (const sk of evSkills) {
-      checkedSkillIds.value.add(sk.id);
+      nextSkills.add(sk.id);
     }
   }
+  checkedSkillIds.value = nextSkills;
 }
 
 function handleSkillCheck(ev, skill) {
@@ -1569,6 +1920,8 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
             :checked-class-ids="checkedClassIds"
             :checked-student-ids="checkedStudentIds"
             :excluded-student-ids="excludedStudentIds"
+            :class-numbers-by-class="classNumbersByClass"
+            :sort-context="sortContext"
             @deselect-all="deselectAll"
             @close="toggleModal('class')"
             @select-class="selectClass"
@@ -1608,6 +1961,11 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
             :user-id="userId"
             :teams="teams"
             :student-team-map="studentTeamMap"
+            :class-numbers-by-class="classNumbersByClass"
+            :sort-by="sortBy"
+            :teams-active="teamsActive"
+            :sort-context="sortContext"
+            @update:sort-by="sortBy = $event"
             @close="toggleModal('report')"
           />
 
@@ -1615,9 +1973,18 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
           <TeamModal
             v-else-if="isTeamModalOpen"
             key="teams"
-            :current-students="currentStudents"
+            :current-students="sortedStudents"
+            :all-students="allStudents"
+            :classes="classes"
+            :checked-class-ids="checkedClassIds"
+            :active-eval-title="selectedEvaluation?.title || ''"
+            :team-inventory="teamInventory"
+            :active-batch-id="teamBatchId"
+            :teams-active="teamsActive"
+            :sort-context="sortContext"
             @close="toggleModal('teams')"
             @teams-created="onTeamsCreated"
+            @inventory-changed="onTeamInventoryChanged"
           />
         </Transition>
       </div>
@@ -1648,7 +2015,9 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
             :class="{ 'is-ghost': drag?.student?.id === student.id }"
             :data-student-id="student.id"
             :style="{
-              '--student-opacity': studentOpacity(student.id),
+              opacity: studentWrapperOpacity(student.id),
+              '--student-color-keep': studentColorKeep(student.id),
+              '--pill-scale': studentPillScale(student.id),
               '--student-ink': '#ffffff',
               outline: priorities[student.id]
                 ? `${priorities[student.id] + 1}px solid var(--priority-color)`
@@ -1659,12 +2028,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
             <div
               class="student-bubble"
               :class="{ 'student-bubble--photo': preferences.showPhoto }"
-              :style="{
-                border: teamsActive
-                  ? `2px solid ${getStudentTeamColor(student.id) || '#457b9d'}`
-                  : 'none',
-                background: 'var(--class-accent)',
-              }"
+              :style="getStudentTeamPillStyle(student.id)"
             >
               <StudentAvatar v-if="preferences.showPhoto" :student="student" />
               <span v-if="formatStudentName(student)" class="student-label">{{
@@ -1699,12 +2063,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
             <div
               class="student-bubble-preview"
               :class="{ 'student-bubble--photo': preferences.showPhoto }"
-              :style="{
-                border: teamsActive
-                  ? `2px solid ${getStudentTeamColor(student.id) || '#457b9d'}`
-                  : 'none',
-                background: 'var(--class-accent)',
-              }"
+              :style="getStudentTeamPillStyle(student.id)"
             >
               <StudentAvatar v-if="preferences.showPhoto" :student="student" />
               <span v-if="formatStudentName(student)" class="student-label">{{
@@ -1749,18 +2108,21 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
   <Settings
     :show="showFilterModal"
     :sort-by="sortBy"
+    :trace-scope="traceScope"
     :gender-filter="genderFilter"
     :teams-active="teamsActive"
     :active-team-id="activeTeamId"
     :teams="teams"
     :active-team-ids="activeTeamIds"
     :team-batches="teamBatches"
+    :team-inventory="teamInventory"
     :team-batch-id="teamBatchId"
     @update:active-team-ids="activeTeamIds = $event"
     @update:team-batch-id="teamBatchId = $event"
     @reset-priorities="priorities = {}"
     @close="showFilterModal = false"
     @update:sort-by="sortBy = $event"
+    @update:trace-scope="traceScope = $event"
     @update:gender-filter="genderFilter = $event"
     @update:teams-active="teamsActive = $event"
     @update:active-team-id="activeTeamId = $event"
@@ -1959,10 +2321,11 @@ textarea {
 
 /* ── Menu buttons ──────────────────────────────────── */
 .fab {
-  width: 100px;
+  min-width: 100px;
+  width: auto;
   border: 2px solid transparent;
   border-radius: 18px;
-  padding: 0.8rem 0.5rem;
+  padding: 0.8rem 0.75rem;
   margin-bottom: 3px;
   color: var(--text-light);
   background: rgba(0, 0, 0, 0.3);
@@ -1973,6 +2336,10 @@ textarea {
   justify-content: center;
   gap: 6px;
   transition: all 0.2s;
+}
+.students-row-left .students-row-btn {
+  min-width: 48px;
+  width: 48px;
 }
 
 .fab svg {
@@ -2838,8 +3205,8 @@ textarea {
   filter: none;
   background: color-mix(
     in srgb,
-    var(--class-accent) calc(var(--student-opacity, 1) * 100%),
-    transparent
+    var(--pill-base-color, var(--class-accent)) var(--student-color-keep, 100%),
+    #081018
   ) !important;
 }
 .student-label {
@@ -2909,15 +3276,15 @@ textarea {
 .rubric-column { min-height: 0; min-width: 0; }
 .rubric-column .zone-segment { min-height: 0; flex: 1 1 0; font-size: clamp(0.65rem, 1.8vh, 1.25rem); }
 .student-bubble--photo {
-  height: 42px;
+  height: calc(42px * var(--pill-scale, 1));
   padding-block: 0;
   padding-left: 0;
   overflow: hidden;
 }
 .student-bubble--photo :deep(.student-avatar) {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 42px;
+  width: calc(42px * var(--pill-scale, 1));
+  height: calc(42px * var(--pill-scale, 1));
+  flex: 0 0 calc(42px * var(--pill-scale, 1));
   border-radius: 0;
 }
 .student-bubble--photo :deep(.student-avatar img) {

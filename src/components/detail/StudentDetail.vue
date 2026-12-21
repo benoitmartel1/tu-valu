@@ -13,9 +13,14 @@ const props = defineProps({
   studentData: { type: Object, default: null },
   allStudents: { type: Array, required: true },
   students: { type: Array, required: true },
+  classNumber: { type: Number, default: null },
   hasStudentSelection: { type: Boolean, default: false },
   hasEvalSelection: { type: Boolean, default: false },
 });
+
+const formattedClassNumber = computed(() =>
+  props.classNumber != null ? String(props.classNumber).padStart(2, "0") : "",
+);
 
 const emit = defineEmits(["close", "deleted", "data-changed", "next-student", "previous-student", "update:activeSection"]);
 
@@ -310,6 +315,9 @@ async function deleteStudent() {
             }}</span>
           </div>
         </div>
+        <span v-if="formattedClassNumber" class="student-class-num">
+          #{{ formattedClassNumber }}
+        </span>
         <DetailHeaderActions duplicate-label="Dupliquer l’élève" delete-label="Supprimer l’élève" :busy="duplicating" @duplicate="duplicateStudent" @delete="deleteStudent" />
       </div>
 

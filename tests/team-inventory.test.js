@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  encodeTeamColor,
+  decodeTeamColor,
+  isBatchExpired,
+  buildTeamInventory,
+  EPHEMERAL_TTL_MS,
+} from "../src/lib/teamInventory.js";
+import {
+  computeClassNumbersByClass,
+  compareStudents,
+} from "../src/lib/studentOrder.js";
+
+test("team color encoding keeps pure CSS hex on decode and preserves metadata", () => {
+  const encoded = encodeTeamColor("#FF0000", {
+    pinned: true,
+    label: "Tchoukball, examen 14 février",
+    classIds: ["c-101"],
+  });
+  const decoded = decodeTeamColor(encoded);
+  assert.equal(decoded.color, "#FF0000");
+  assert.equal(decoded.meta.pinned, true);
+  assert.equal(decoded.meta.ephemeral, false);
+  assert.equal(decoded.meta.label, "Tchoukball, examen 14 février");
+  assert.deepEqual(decoded.meta.classIds, ["c-101"]);
+
+  // Legacy plain hex color decodes cleanly without metadata
+  assert.deepEqual(decodeTeamColor("#0066CC"), { color: "#0066CC", meta: null });
+});
+
+test("ephemeral batches expire after 24h while pinned and legacy batches never auto-expire", () => {
+  const now = Date.parse("2026-12-20T18:00:00Z");
+  const oldIso = new Date(now - EPHEMERAL_TTL_MS - 60_000).toISOString();
+  const recentIso = new Date(now - 3600_000).toISOString();
+
+  assert.equal(
+    isBatchExpired({ ephemeral: true, pinned: false, createdAt: oldIso }, now),
+    true,
+  );
+  assert.equal(
+    isBatchExpired({ ephemeral: true, pinned: false, createdAt: recentIso }, now),
+    false,
+  );
+  assert.equal(
+    isBatchExpired({ ephemeral: false, pinned: true, createdAt: oldIso }, now),
+    false,
+  );
+  // Legacy batch (ephemeral: false, pinned: false)
+  assert.equal(
+    isBatchExpired({ ephemeral: false, pinned: false, createdAt: oldIso }, now),
+    false,
+  );
+});
+
+test("buildTeamInventory infers group membership and strips metadata from team colors", () => {
+  const classes = [
+    { id: "c101", name: "101" },
+    { id: "c201", name: "201" },
+  ];
+  const students = [
+    { id: "s1", firstname: "Leïla", class_id: "c101", class_ids: ["c101"] },
+    { id: "s2", firstname: "Justine", class_id: "c101", class_ids: ["c101"] },
+  ];
+  const rawTeams = [
+    {
+      id: "t1",
+      batch_id: "b1",
+      name: "Loups agiles",
+      color: encodeTeamColor("#FF0000", {
+        pinned: true,
+        label: "Volley 9 janvier",
+      }),
+      created_at: "2026-01-09T14:00:00Z",
+    },
+    {
+      id: "t2",
+      batch_id: "b1",
+      name: "Tigres rusés",
+      color: "#0066CC",
+      created_at: "2026-01-09T14:00:01Z",
+    },
+  ];
+  const rels = [
+    { student_id: "s1", team_id: "t1" },
+    { student_id: "s2", team_id: "t2" },
+  ];
+
+  const { normalizedTeams, batches } = buildTeamInventory(
+    rawTeams,
+    rels,
+    students,
+    classes,
+  );
+
+  assert.equal(normalizedTeams[0].color, "#FF0000");
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].label, "Volley 9 janvier");
+  assert.equal(batches[0].pinned, true);
+  assert.deepEqual(batches[0].classIds, ["c101"]);
+  assert.deepEqual(batches[0].classNames, ["101"]);
+  assert.equal(batches[0].studentCount, 2);
+
+  // Calling buildTeamInventory a second time on already-normalized teams (e.g. LiveSession computed)
+  // must preserve pinned state and custom label!
+  const secondPass = buildTeamInventory(
+    normalizedTeams,
+    rels,
+    students,
+    classes,
+  );
+  assert.equal(secondPass.batches[0].pinned, true);
+  assert.equal(secondPass.batches[0].label, "Volley 9 janvier");
+});
+
+test("computeClassNumbersByClass recalculates 1..N per class even with Loi 25 truncated surnames", () => {
+  const classes = [{ id: "101", name: "101" }];
+  const students = [
+    { id: "eliana", class_id: "101", class_ids: ["101"], firstname: "Eliana", lastname: "B", class_numbers: { "101": "03" } },
+    { id: "henri", class_id: "101", class_ids: ["101"], firstname: "Henri", lastname: "B", class_numbers: { "101": "04" } },
+    { id: "justine", class_id: "101", class_ids: ["101"], firstname: "Justine", lastname: "B", class_numbers: { "101": "02" } },
+    { id: "leila", class_id: "101", class_ids: ["101"], firstname: "Leïla Aïcha", lastname: "", class_numbers: { "101": "01" } },
+  ];
+
+  const byClass = computeClassNumbersByClass(students, classes);
+  assert.deepEqual(byClass["101"], {
+    leila: 1,
+    justine: 2,
+    eliana: 3,
+    henri: 4,
+  });
+
+  const sorted = [...students].sort((a, b) =>
+    compareStudents(a, b, {
+      sortBy: "classNumber",
+      classNumbersByClass: byClass,
+      contextClassId: "101",
+    }),
+  );
+  assert.deepEqual(
+    sorted.map((s) => s.id),
+    ["leila", "justine", "eliana", "henri"],
+  );
+});

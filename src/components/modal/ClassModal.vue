@@ -8,6 +8,11 @@ import StudentAvatar from "../StudentAvatar.vue";
 import { preferences } from "../../stores/preferences";
 import { useUserFilter } from "../../stores/userFilters";
 import { belongsTo, fullName } from "../../lib/domain";
+import {
+  compareStudents,
+  formatClassNumber,
+  getStudentClassNumber,
+} from "../../lib/studentOrder";
 import { mutate } from "../../lib/data";
 import { supabase } from "../../supabase";
 import { createProtectedStudents } from "../../stores/protectedStudents";
@@ -23,6 +28,8 @@ const props = defineProps({
   checkedClassIds: { type: Set, required: true },
   checkedStudentIds: { type: Set, required: true },
   excludedStudentIds: { type: Set, required: true },
+  classNumbersByClass: { type: Object, default: () => ({}) },
+  sortContext: { type: Object, default: () => ({ sortBy: "classNumber" }) },
 });
 
 const emit = defineEmits([
@@ -96,13 +103,26 @@ function getClassName(classId) {
   return cls ? cls.name : "";
 }
 
-function getCurrentClassStudents() {
+const currentClassStudents = computed(() => {
   if (!props.selectedClassId) return [];
+  const ctx = {
+    ...props.sortContext,
+    classNumbersByClass: props.classNumbersByClass,
+    contextClassId: props.selectedClassId,
+  };
   return props.allStudents
     .filter((s) => belongsTo(s, props.selectedClassId))
-    .sort((a, b) =>
-      (a.firstname || "").localeCompare(b.firstname || "", "fr-FR"),
-    );
+    .sort((a, b) => compareStudents(a, b, ctx));
+});
+
+function studentClassNum(student) {
+  if (!student) return null;
+  return getStudentClassNumber(
+    props.classNumbersByClass,
+    student,
+    props.selectedClassId,
+    props.checkedClassIds,
+  );
 }
 
 // ── Event handlers ──────────────────────────────────────
@@ -359,7 +379,7 @@ function onStudentImported() {
                       :class="{ 'student-gallery': preferences.gallery }"
                     >
                       <div
-                        v-for="student in getCurrentClassStudents()"
+                        v-for="student in currentClassStudents"
                         :key="student.id"
                         class="student-item-row"
                       >
@@ -370,14 +390,21 @@ function onStudentImported() {
                           }"
                           @click="studentDetailId = studentDetailId === student.id ? null : student.id"
                         >
-                          <!-- <span>{{ student.student_number }}</span> -->
                           <StudentAvatar
                             v-if="preferences.gallery"
                             :student="student"
                           />
                           <span class="student-name" :title="fullName(student)">
                             <template v-if="preferences.gallery">
-                              <span class="student-firstname">{{ student.firstname }}</span>
+                              <span class="student-firstname">
+                                <span
+                                  v-if="studentClassNum(student)"
+                                  class="student-class-num"
+                                  >{{
+                                    formatClassNumber(studentClassNum(student))
+                                  }}</span
+                                >{{ student.firstname }}</span
+                              >
                               <span class="student-lastname">{{ student.lastname }}</span>
                           <span
                             class="row-checkbox gallery-checkbox"
@@ -401,7 +428,15 @@ function onStudentImported() {
                             />
                           </span>
                             </template>
-                            <template v-else>{{ fullName(student) }}</template>
+                            <template v-else
+                              ><span
+                                v-if="studentClassNum(student)"
+                                class="student-class-num"
+                                >{{
+                                  formatClassNumber(studentClassNum(student))
+                                }}</span
+                              >{{ fullName(student) }}</template
+                            >
                           </span>
                           <span
                             v-if="!preferences.gallery"
@@ -429,7 +464,7 @@ function onStudentImported() {
                         </button>
                       </div>
                       <div
-                        v-if="!getCurrentClassStudents()?.length"
+                        v-if="!currentClassStudents.length"
                         class="picker-empty"
                       >
                         Aucun élève dans cette classe
@@ -454,7 +489,14 @@ function onStudentImported() {
                   allStudents.find((s) => s.id === studentDetailId)
                 "
                 :all-students="allStudents"
-                :students="selectedClassId ? getCurrentClassStudents() : bankStudents"
+                :students="selectedClassId ? currentClassStudents : bankStudents"
+                :class-number="
+                  studentDetailId
+                    ? studentClassNum(
+                        allStudents.find((s) => s.id === studentDetailId),
+                      )
+                    : null
+                "
                 :has-student-selection="
                   checkedClassIds.size > 0 || checkedStudentIds.size > 0
                 "

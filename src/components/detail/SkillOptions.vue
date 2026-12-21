@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
-import { ChevronLeft, ChevronRight } from "@lucide/vue";
+import { ChevronLeft, ChevronRight, Minus, Plus } from "@lucide/vue";
 import { supabase } from "../../supabase";
 import { mutate, duplicateRecord } from "../../lib/data";
 import ScalePreview from "../ScalePreview.vue";
@@ -97,13 +97,35 @@ onMounted(async () => {
     busy.value = false;
   }
 });
+function stepMaxObservations(delta) {
+  if (!skill.value) return;
+  const current = Number(skill.value.max_observations) || 0;
+  const next = Math.max(0, current + delta);
+  skill.value.max_observations = next > 0 ? next : null;
+  save();
+}
+
+function onMaxObservationsInputChange() {
+  if (!skill.value) return;
+  const parsed = Number(skill.value.max_observations);
+  skill.value.max_observations =
+    Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+  save();
+}
+
 async function save(changeScale = false) {
   busy.value = true;
   error.value = "";
   try {
+    const parsedMax = Number(skill.value.max_observations);
+    const normalizedMax =
+      Number.isFinite(parsedMax) && parsedMax > 0
+        ? Math.floor(parsedMax)
+        : null;
+    skill.value.max_observations = normalizedMax;
     const values = {
       grading_mode: skill.value.grading_mode,
-      max_observations: skill.value.max_observations || null,
+      max_observations: normalizedMax,
     };
     if (changeScale) {
       if (values.grading_mode === "letter")
@@ -222,15 +244,37 @@ defineExpose({ duplicate, busy });
     </div>
     <div v-show="section === 'info'" id="skill-panel-info" role="tabpanel" aria-labelledby="skill-tab-info" class="skill-options-panel">
     <slot name="info" />
-    <label
-      >Maximum de traces par élève<input
-        type="number"
-        min="1"
-        step="1"
-        v-model.number="skill.max_observations"
-        placeholder="Illimité"
-        @change="save()"
-    /></label>
+    <div class="max-obs-field">
+      <label for="skill-max-observations">Maximum de traces par élève</label>
+      <div class="max-obs-controls">
+        <button
+          type="button"
+          class="max-obs-btn"
+          aria-label="Diminuer le maximum de traces (0 = illimité)"
+          :disabled="!skill.max_observations || skill.max_observations <= 0"
+          @click="stepMaxObservations(-1)"
+        >
+          <Minus :size="18" :stroke-width="2.5" />
+        </button>
+        <input
+          id="skill-max-observations"
+          type="number"
+          min="0"
+          step="1"
+          v-model.number="skill.max_observations"
+          placeholder="Illimité"
+          @change="onMaxObservationsInputChange"
+        />
+        <button
+          type="button"
+          class="max-obs-btn"
+          aria-label="Augmenter le maximum de traces"
+          @click="stepMaxObservations(1)"
+        >
+          <Plus :size="18" :stroke-width="2.5" />
+        </button>
+      </div>
+    </div>
     <small
       >Le maximum s’applique à tout l’historique de cette habileté. Une absence
       ne compte pas.</small
@@ -266,4 +310,31 @@ defineExpose({ duplicate, busy });
 .letter-bound-controls input { width: 100%; min-width: 0; text-align: center; font-size: 1rem; padding: 0.5rem 0 !important; }
 .skill-options-legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .skill-options-panel { display: flex; flex-direction: column; gap: 0.65rem; min-width: 0; }
+.max-obs-field { display: flex; flex-direction: column; gap: 0.4rem; }
+.max-obs-controls { display: flex; align-items: center; gap: 0.45rem; }
+.max-obs-controls input {
+  flex: 1;
+  text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.max-obs-controls input::-webkit-outer-spin-button,
+.max-obs-controls input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.max-obs-btn {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  border: 1px solid var(--border-color) !important;
+  background: var(--surface-muted) !important;
+  color: var(--text-light) !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 </style>

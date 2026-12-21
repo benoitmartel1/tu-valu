@@ -8,9 +8,11 @@ import Popup from "./Popup.vue";
 const props = defineProps({
   activeTeamIds: { type: Array, default: () => [] },
   teamBatches: { type: Array, default: () => [] },
+  teamInventory: { type: Array, default: () => [] },
   teamBatchId: String,
   show: { type: Boolean, required: true },
   sortBy: { type: String, required: true },
+  traceScope: { type: String, default: "all" },
   genderFilter: { type: String, required: true },
   teamsActive: { type: Boolean, required: true },
   activeTeamId: { type: [String, null], default: null },
@@ -23,6 +25,7 @@ const emit = defineEmits([
   "update:teamBatchId",
   "reset-priorities",
   "update:sortBy",
+  "update:traceScope",
   "update:genderFilter",
   "update:teamsActive",
   "update:activeTeamId",
@@ -55,8 +58,10 @@ function getTeamColor(teamId) {
     "#00CED1",
   ];
   if (!teamId) return null;
+  const team = props.teams.find((t) => t.id === teamId);
+  if (team?.color) return team.color;
   const teamIndex = props.teams.findIndex((t) => t.id === teamId);
-  return teamColors[teamIndex % teamColors.length];
+  return teamIndex >= 0 ? teamColors[teamIndex % teamColors.length] : null;
 }
 </script>
 
@@ -91,16 +96,20 @@ function getTeamColor(teamId) {
       <!-- Sort by section -->
       <div class="settings-section">
         <h3 class="settings-section-title">Trier par</h3>
-        <label
-          ><input
-            type="radio"
-            name="sortBy"
-            :checked="sortBy === 'ability'"
-            @change="$emit('update:sortBy', 'ability')"
-          />
-          Niveau d’habileté</label
-        >
         <div class="settings-options">
+          <label
+            class="settings-option"
+            :class="{ active: sortBy === 'classNumber' }"
+          >
+            <input
+              type="radio"
+              name="sortBy"
+              value="classNumber"
+              :checked="sortBy === 'classNumber'"
+              @change="$emit('update:sortBy', 'classNumber')"
+            />
+            <span># classe</span>
+          </label>
           <label
             class="settings-option"
             :class="{ active: sortBy === 'firstname' }"
@@ -129,8 +138,21 @@ function getTeamColor(teamId) {
           </label>
           <label
             class="settings-option"
-            :class="{ active: sortBy === 'team' }"
+            :class="{ active: sortBy === 'ability' }"
+          >
+            <input
+              type="radio"
+              name="sortBy"
+              value="ability"
+              :checked="sortBy === 'ability'"
+              @change="$emit('update:sortBy', 'ability')"
+            />
+            <span>Niveau d’habileté</span>
+          </label>
+          <label
             v-if="teamsActive && teams.length > 0"
+            class="settings-option"
+            :class="{ active: sortBy === 'team' }"
           >
             <input
               type="radio"
@@ -140,6 +162,39 @@ function getTeamColor(teamId) {
               @change="$emit('update:sortBy', 'team')"
             />
             <span>Équipe</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Trace scope for darkening / frequency -->
+      <div class="settings-section">
+        <h3 class="settings-section-title">Assombrissement (traces)</h3>
+        <div class="settings-options">
+          <label
+            class="settings-option"
+            :class="{ active: traceScope === 'all' }"
+          >
+            <input
+              type="radio"
+              name="traceScope"
+              value="all"
+              :checked="traceScope === 'all'"
+              @change="$emit('update:traceScope', 'all')"
+            />
+            <span>Historique</span>
+          </label>
+          <label
+            class="settings-option"
+            :class="{ active: traceScope === 'today' }"
+          >
+            <input
+              type="radio"
+              name="traceScope"
+              value="today"
+              :checked="traceScope === 'today'"
+              @change="$emit('update:traceScope', 'today')"
+            />
+            <span>Séance du jour</span>
           </label>
         </div>
       </div>
@@ -208,11 +263,16 @@ function getTeamColor(teamId) {
             :value="teamBatchId"
             @change="$emit('update:teamBatchId', $event.target.value)"
           >
-            <option v-for="(id, index) in teamBatches" :key="id" :value="id">
+            <option
+              v-for="(id, index) in teamBatches"
+              :key="id"
+              :value="id"
+            >
               {{
-                id === "legacy"
+                teamInventory.find((b) => b.id === id)?.label ||
+                (id === "legacy"
                   ? "Anciennes équipes"
-                  : `Ensemble ${teamBatches.length - index}`
+                  : `Ensemble ${teamBatches.length - index}`)
               }}
             </option>
           </PopupSelect></label
@@ -298,30 +358,30 @@ function getTeamColor(teamId) {
 .settings-option {
   display: flex;
   align-items: center;
+  justify-content: center;
+  text-align: center;
   gap: 0.5rem;
   padding: 0.75rem 1rem;
-  border: 2px solid #e0e0e0;
-  border-radius: 8px;
+  border: 2px solid var(--border-color);
+  border-radius: 10px;
   background: var(--surface);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: border-color 0.15s, background 0.15s;
   font-size: 0.95rem;
 }
 
 .settings-option:focus-visible {
-  background: #e8f0fe;
-  border-color: #4a90d9;
+  border-color: var(--accent);
 }
 
 .settings-option.active {
-  background: #fff3cd;
-  border-color: #ffc107;
-  font-weight: 600;
+  border-color: var(--accent);
+  font-weight: 700;
 }
 
-.settings-option input[type="radio"] {
-  margin: 0;
-  cursor: pointer;
+.settings-option input[type="radio"],
+.settings-option input[type="checkbox"] {
+  display: none;
 }
 
 .settings-option span {
