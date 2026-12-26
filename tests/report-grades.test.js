@@ -5,7 +5,15 @@ import {
   reportGradeLabel,
   reportEventLabel,
   BONUS_STAR_MARKER,
+  CATEGORY_MODE_COMBINED,
+  CATEGORY_MODE_SEPARATE,
   isBonusStarEvent,
+  isCategoryCombined,
+  categoryEventSign,
+  categoryEventName,
+  categorySummary,
+  categoryBreakdown,
+  gradeTone,
   formatEventComment,
 } from "../src/lib/reportGrades.js";
 const skill = { grading_mode: "numeric", scale: ["1", "2", "3", "4", "5"] };
@@ -103,4 +111,66 @@ test("bonus star marker scores as 110% (A+) across numeric, letter, and rubric s
   const rubric = { grading_mode: "rubric", scale: ["-3", "0", "3"] };
   assert.equal(reportPercentage({ level: "3", comment: BONUS_STAR_MARKER }, rubric), 110);
   assert.equal(reportEventLabel({ level: "3", comment: BONUS_STAR_MARKER }, rubric, "percent"), "110");
+});
+
+test("category mode toggle, summary average (+/-, %, letter), and per-category breakdown", () => {
+  assert.equal(isCategoryCombined({ grading_mode: "category" }), false);
+  assert.equal(isCategoryCombined({ grading_mode: "category", criteria: [CATEGORY_MODE_SEPARATE] }), false);
+  assert.equal(isCategoryCombined({ grading_mode: "category", criteria: [CATEGORY_MODE_COMBINED] }), true);
+
+  const sample = [
+    ...Array.from({ length: 5 }, () => ({ level: "Esprit sportif", criterion: "+1" })),
+    ...Array.from({ length: 3 }, () => ({ level: "Esprit sportif", criterion: "-1" })),
+    { level: "abs" },
+  ];
+  assert.deepEqual(categorySummary(sample, "original"), {
+    positives: 5,
+    negatives: 3,
+    total: 8,
+    net: 2,
+    percent: 62.5,
+    label: "+2",
+  });
+  assert.equal(categorySummary(sample, "percent").label, "63");
+  assert.equal(categorySummary(sample, "letter").label, "B-");
+
+  const tied = [
+    { level: "Respect", criterion: "+1" },
+    { level: "Respect", criterion: "-1" },
+  ];
+  assert.equal(categorySummary(tied, "original").label, "0");
+  assert.equal(categorySummary(tied, "percent").label, "50");
+
+  const negative = [
+    { level: "Respect", criterion: "-1" },
+    { level: "Respect", criterion: "-1" },
+  ];
+  assert.equal(categorySummary(negative, "original").label, "−2");
+  assert.equal(categorySummary([{ level: "Acquis" }], "original").label, "—");
+
+  assert.equal(categoryEventSign({ level: "Respect", criterion: "+1" }), 1);
+  assert.equal(categoryEventSign({ level: "Respect", criterion: "-1" }), -1);
+  assert.equal(categoryEventName({ level: "Respect", criterion: "+1" }), "Respect");
+  assert.equal(categoryEventName({ level: "+1", criterion: "Respect" }), "Respect");
+
+  const mixed = [
+    { level: "Esprit sportif", criterion: "+1" },
+    { level: "Respect", criterion: "+1" },
+    { level: "Esprit sportif", criterion: "-1" },
+    { level: "Esprit sportif", criterion: "+1" },
+  ];
+  assert.deepEqual(categoryBreakdown(mixed), [
+    { name: "Esprit sportif", positives: 2, negatives: 1, total: 3, net: 1 },
+    { name: "Respect", positives: 1, negatives: 0, total: 1, net: 1 },
+  ]);
+});
+
+test("gradeTone maps percentages to pos / mid / neg color bands", () => {
+  assert.equal(gradeTone(null), "");
+  assert.equal(gradeTone(100), "pos");
+  assert.equal(gradeTone(80), "pos");
+  assert.equal(gradeTone(79.9), "mid");
+  assert.equal(gradeTone(60), "mid");
+  assert.equal(gradeTone(59.9), "neg");
+  assert.equal(gradeTone(0), "neg");
 });

@@ -2,7 +2,7 @@
 import { resizeReportColumns } from "../../lib/reportColumns.js";
 import LoadingPopup from "../popup/LoadingPopup.vue";
 import { ref, computed, watch, onMounted } from "vue";
-import { ChevronUp, Download, ChevronLeft, Eye, Star, User, Hash, Percent, CaseUpper } from "@lucide/vue";
+import { ChevronUp, Download, ChevronLeft, Eye, Star, Check, User, Hash, Percent, CaseUpper } from "@lucide/vue";
 import { allRows, downloadCsv } from "../../lib/data";
 import {
   csvText,
@@ -22,6 +22,10 @@ import {
   isBonusStarEvent,
   formatEventComment,
   BONUS_STAR_MARKER,
+  isCategoryCombined,
+  categoryEventName,
+  categoryEventSign,
+  categorySummary,
 } from "../../lib/reportGrades";
 import { useUserFilter } from "../../stores/userFilters";
 import EvaluationMarks from "../EvaluationMarks.vue";
@@ -90,12 +94,83 @@ let resizeStartWidths = {};
 const reportColumns = computed(() => [
   "student", ...(reportData.value?.skills || []).map((skill) => `skill-${skill.id}`),
 ]);
-const columnWidthTotal = computed(() =>
-  reportColumns.value.reduce((total, key) => total + (columnWidths.value[key] || 0), 0));
-function reportColumnStyle(key) {
-  if (!reportColumns.value.every((column) => columnWidths.value[column])) return {};
-  return { width: `${columnWidths.value[key] / columnWidthTotal.value * 100}%` };
+watch(
+  () => reportColumns.value.join("|"),
+  () => {
+    columnWidths.value = {};
+  },
+);
+const studentColumnWidthPx = computed(() => {
+  const students = reportData.value?.students || [];
+  let longest = "Élève";
+  for (const s of students) {
+    const label = formatStudentFullName(s);
+    if (label.length > longest.length) longest = label;
+  }
+  let textWidth = longest.length * 10.5;
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.font = "600 18.4px system-ui, -apple-system, sans-serif";
+      let maxMeasured = ctx.measureText("Élève").width;
+      for (const s of students) {
+        const w = ctx.measureText(formatStudentFullName(s)).width;
+        if (w > maxMeasured) maxMeasured = w;
+      }
+      textWidth = maxMeasured;
+    }
+  }
+  // Reserve space for #classe badge + cell horizontal padding
+  return Math.max(140, Math.min(360, Math.ceil(textWidth + 68)));
+});
+function defaultSkillColumnWidth(skill) {
+  if (skill?.grading_mode === "category") {
+    return skill.categoryLabel ? 114 : 168;
+  }
+  const conv = conversion.value || "original";
+  if (conv === "original" && skill?.grading_mode === "numeric") {
+    return 118;
+  }
+  if (conv === "percent" || skill?.grading_mode === "rubric") {
+    return 142;
+  }
+  return 134;
 }
+
+const allColumnsSized = computed(() =>
+  reportColumns.value.every((column) => columnWidths.value[column]),
+);
+
+const columnWidthTotal = computed(() =>
+  allColumnsSized.value
+    ? reportColumns.value.reduce(
+        (total, key) => total + (columnWidths.value[key] || 0),
+        0,
+      )
+    : studentColumnWidthPx.value +
+      (reportData.value?.skills || []).reduce(
+        (total, sk) => total + defaultSkillColumnWidth(sk),
+        0,
+      ),
+);
+
+function reportColumnStyle(key) {
+  if (allColumnsSized.value) {
+    return { width: `${columnWidths.value[key]}px` };
+  }
+  if (key === "student") {
+    return { width: `${studentColumnWidthPx.value}px` };
+  }
+  const skill = (reportData.value?.skills || []).find(
+    (sk) => `skill-${sk.id}` === key,
+  );
+  return { width: `${defaultSkillColumnWidth(skill)}px` };
+}
+
+const reportTableStyle = computed(() => ({
+  width: `${columnWidthTotal.value}px`,
+}));
 
 function captureColumnWidths() {
   const headers = reportTableHeader.value?.querySelectorAll("th");
@@ -220,19 +295,12 @@ function compareReportStudents(a, b, contextClassId = null) {
       );
       if (!events.length) return null;
       if (skill?.grading_mode === "category") {
-        const signed = events.filter(
-          (e) =>
-            e.criterion === "+1" ||
-            e.criterion === "-1" ||
-            e.level === "+1" ||
-            e.level === "-1",
-        );
-        if (!signed.length) return null;
-        return signed.reduce((sum, e) => {
-          const sign =
-            e.criterion === "+1" || e.level === "+1" ? 1 : -1;
-          return sum + sign;
-        }, 0);
+        const summary = categorySummary(events, conversion.value || "original");
+        if (summary.total === 0) return null;
+        const isOriginal = !conversion.value || conversion.value === "original";
+        return isOriginal
+          ? summary.net + (summary.percent || 0) * 0.0001
+          : (summary.percent || 0) + summary.net * 0.0001;
       }
       const latest = [...events].sort(
         (a, b) => new Date(b.created_at) - new Date(a.created_at),
@@ -332,15 +400,31 @@ async function loadReportData() {
       }
     }
     const selectedIds = new Set(selectedSkills.map((sk) => sk.id));
-    const reportSkills = selectedSkills.flatMap((sk) =>
-      sk.grading_mode === "rubric"
-        ? sk.criteria.map((criterion) => ({
-            ...sk,
-            id: `${sk.id}:${criterion}`,
-            name: `${sk.name} — ${criterion}`,
-          }))
-        : [sk],
-    );
+    const reportSkills = selectedSkills.flatMap((sk) => {
+      if (sk.grading_mode === "rubric") {
+        return sk.criteria.map((criterion) => ({
+          ...sk,
+          id: `${sk.id}:${criterion}`,
+          baseName: sk.name,
+          subLabel: criterion,
+          name: `${sk.name} — ${criterion}`,
+        }));
+      }
+      if (sk.grading_mode === "category" && !isCategoryCombined(sk)) {
+        const cats =
+          Array.isArray(sk.scale) && sk.scale.length > 0 ? sk.scale : [];
+        return cats.map((cat) => ({
+          ...sk,
+          id: `${sk.id}:${cat}`,
+          sourceSkillId: sk.id,
+          categoryLabel: cat,
+          baseName: sk.name,
+          subLabel: cat,
+          name: `${sk.name} — ${cat}`,
+        }));
+      }
+      return [sk];
+    });
     const reportEvents = events.flatMap((event) => {
       if (event.level === "abs" && !event.skill_id)
         return selectedSkills
@@ -356,6 +440,21 @@ async function loadReportData() {
           }));
         return [{ ...event, skill_id: `${skill.id}:${event.criterion}` }];
       }
+      if (skill?.grading_mode === "category" && !isCategoryCombined(skill)) {
+        const cats =
+          Array.isArray(skill.scale) && skill.scale.length > 0
+            ? skill.scale
+            : [];
+        if (event.level === "abs") {
+          return cats.map((cat) => ({
+            ...event,
+            skill_id: `${skill.id}:${cat}`,
+          }));
+        }
+        return [
+          { ...event, skill_id: `${skill.id}:${categoryEventName(event)}` },
+        ];
+      }
       return [event];
     });
     for (const event of reportEvents) {
@@ -363,12 +462,20 @@ async function loadReportData() {
         const source = selectedSkills.find((sk) =>
           event.skill_id?.startsWith(`${sk.id}:`),
         );
-        if (source)
+        if (source) {
+          const suffix = event.skill_id.slice(source.id.length + 1);
+          const subLabel = suffix || event.criterion || "Ancien critère";
           reportSkills.push({
             ...source,
             id: event.skill_id,
-            name: `${source.name} — ${event.criterion || "Ancien critère"}`,
+            sourceSkillId: source.id,
+            categoryLabel:
+              source.grading_mode === "category" ? suffix : undefined,
+            baseName: source.name,
+            subLabel,
+            name: `${source.name} — ${subLabel}`,
           });
+        }
       }
     }
     // Current observations have no session_id: chart them by observation day.
@@ -521,7 +628,19 @@ function studentSkillMax(studentId, skillId) {
     : null;
 }
 
+function studentCategorySummary(studentId, skillId) {
+  const nonAbs = getStudentEvents(studentId).filter(
+    (e) => e.skill_id === skillId && e.level !== "abs",
+  );
+  return categorySummary(nonAbs, conversion.value || "original");
+}
+
 function studentSkillAvg(studentId, skillId) {
+  const skill = reportData.value?.skills.find((sk) => sk.id === skillId);
+  if (skill?.grading_mode === "category") {
+    const summary = studentCategorySummary(studentId, skillId);
+    return summary.total > 0 ? summary.label : null;
+  }
   const vals = getStudentEvents(studentId)
     .filter((e) => e.skill_id === skillId)
     .map((e) =>
@@ -534,7 +653,7 @@ function studentSkillAvg(studentId, skillId) {
   if (vals.length === 0) return null;
   return reportDisplayGrade(
     vals.reduce((a, b) => a + b, 0) / vals.length,
-    reportData.value?.skills.find((sk) => sk.id === skillId),
+    skill,
   );
 }
 
@@ -1036,7 +1155,11 @@ defineExpose({
                         :key="skill.id"
                         class="detail-th-skill"
                       >
-                        {{ skill.name }}
+                        <template v-if="skill.subLabel">
+                          <span class="report-header-main">{{ skill.baseName }}</span>
+                          <span class="report-header-sub">{{ skill.subLabel }}</span>
+                        </template>
+                        <template v-else>{{ skill.name }}</template>
                       </th>
                     </tr>
                   </thead>
@@ -1058,6 +1181,59 @@ defineExpose({
                           class="report-abs"
                         >
                           ABS
+                        </span>
+                        <span
+                          v-else-if="
+                            skill.grading_mode === 'category' &&
+                            studentSkillCount(
+                              reportSelectedStudent.id,
+                              skill.id,
+                            ) > 0
+                          "
+                          class="skill-stats skill-stats--category"
+                        >
+                          <span class="stat-group">
+                            <span class="stat-item"
+                              ><Eye :size="11" />
+                              <span class="stat-val">{{
+                                studentCategorySummary(
+                                  reportSelectedStudent.id,
+                                  skill.id,
+                                ).total ||
+                                studentSkillCount(
+                                  reportSelectedStudent.id,
+                                  skill.id,
+                                )
+                              }}</span></span
+                            >
+                            <span class="stat-item cat-pos"
+                              ><span>+</span>
+                              <span class="stat-val">{{
+                                studentCategorySummary(
+                                  reportSelectedStudent.id,
+                                  skill.id,
+                                ).positives
+                              }}</span></span
+                            >
+                            <span class="stat-item cat-neg"
+                              ><span>−</span>
+                              <span class="stat-val">{{
+                                studentCategorySummary(
+                                  reportSelectedStudent.id,
+                                  skill.id,
+                                ).negatives
+                              }}</span></span
+                            >
+                            <span class="stat-item"
+                              ><span class="stat-tilde">~</span>
+                              <span class="stat-val">{{
+                                studentCategorySummary(
+                                  reportSelectedStudent.id,
+                                  skill.id,
+                                ).label
+                              }}</span></span
+                            >
+                          </span>
                         </span>
                         <span
                           v-else-if="
@@ -1153,7 +1329,33 @@ defineExpose({
                         class="detail-td-level"
                       >
                         <template v-if="event.skill_id === skill.id">
-                          {{ formatReportEvent(event) }}
+                          <span
+                            v-if="
+                              skill.categoryLabel &&
+                              event.level !== 'abs' &&
+                              categoryEventSign(event) != null
+                            "
+                            :class="
+                              categoryEventSign(event) === 1
+                                ? 'cat-pos'
+                                : 'cat-neg'
+                            "
+                          >
+                            {{ categoryEventSign(event) === 1 ? "+" : "−" }}
+                          </span>
+                          <Check
+                            v-else-if="
+                              skill.categoryLabel &&
+                              event.level !== 'abs' &&
+                              categoryEventSign(event) == null
+                            "
+                            :size="14"
+                            class="cat-neutral"
+                            aria-label="Observation"
+                          />
+                          <template v-else>{{
+                            formatReportEvent(event)
+                          }}</template>
                           <Star
                             v-if="isBonusStarEvent(event)"
                             :size="13"
@@ -1181,7 +1383,7 @@ defineExpose({
                 </div>
                 <template v-else>
                   <div class="report-table-scroll">
-                  <table class="report-table" :class="{ 'report-table--resizing': resizingColumn }">
+                  <table class="report-table" :class="{ 'report-table--resizing': resizingColumn }" :style="reportTableStyle">
                     <colgroup>
                       <col v-for="key in reportColumns" :key="key" :style="reportColumnStyle(key)" />
                     </colgroup>
@@ -1214,8 +1416,14 @@ defineExpose({
                           class="report-th-skill-col"
                         :aria-sort="skillSort?.skillId === skill.id ? skillSort.direction : 'none'"
                         >
-                        <button class="report-header-button" @click="cycleSkillSort(skill.id)">
-                          <span class="report-header-label">{{ skill.name }}</span>
+                        <button class="report-header-button" :title="skill.name" @click="cycleSkillSort(skill.id)">
+                          <span class="report-header-label">
+                            <template v-if="skill.subLabel">
+                              <span class="report-header-main">{{ skill.baseName }}</span>
+                              <span class="report-header-sub">{{ skill.subLabel }}</span>
+                            </template>
+                            <template v-else>{{ skill.name }}</template>
+                          </span>
                           <span v-if="skillSort?.skillId === skill.id" aria-hidden="true">{{ skillSort.direction === 'ascending' ? '↑' : '↓' }}</span>
                         </button>
                         <span v-if="`skill-${skill.id}` !== reportColumns.at(-1)" class="report-column-resizer" role="separator" aria-orientation="vertical" :aria-label="`Redimensionner la colonne ${skill.name}`" tabindex="0"
@@ -1229,23 +1437,29 @@ defineExpose({
                         :key="group.classId"
                       >
                         <tr v-if="groupByClass" class="report-class-header">
-                          <td :colspan="reportData.skills.length + 1">Classe {{ group.className }}</td>
+                          <td :colspan="reportData.skills.length + 1">
+                            <span class="report-class-label">Classe {{ group.className }}</span>
+                          </td>
                         </tr>
                         <tr v-for="student in group.students" :key="student.id">
                           <td
                             class="report-td-student report-td-student--clickable"
                             @click="reportSelectedStudentId = student.id"
                           >
-                            <span
-                              v-if="rowClassNumber(student, group.classId)"
-                              class="student-class-num"
-                              >{{
-                                formatClassNumber(
-                                  rowClassNumber(student, group.classId),
-                                )
-                              }}</span
-                            >
-                            {{ formatStudentFullName(student) }}
+                            <span class="report-student-cell">
+                              <span
+                                v-if="rowClassNumber(student, group.classId)"
+                                class="student-class-num"
+                                >{{
+                                  formatClassNumber(
+                                    rowClassNumber(student, group.classId),
+                                  )
+                                }}</span
+                              >
+                              <span class="report-student-label">{{
+                                formatStudentFullName(student)
+                              }}</span>
+                            </span>
                           </td>
                           <td
                             v-for="skill in reportData.skills"
@@ -1265,8 +1479,11 @@ defineExpose({
                               <EvaluationMarks
                                 v-else
                                 :events="getStudentEvents(student.id).filter((event) => event.skill_id === skill.id)"
+                                :skill="skill"
                                 :format-event="formatReportEvent"
                                 :average-label="studentSkillAvg(student.id, skill.id) ?? '—'"
+                                :is-category="skill.grading_mode === 'category'"
+                                :category-split="Boolean(skill.categoryLabel)"
                               />
                             </template>
                             <span v-else class="stats-na--empty" aria-label="Aucune évaluation"></span>
@@ -1464,9 +1681,31 @@ defineExpose({
   font: inherit;
   cursor: pointer;
 }
-.report-table thead th.report-th-student { position: relative; overflow: visible; }
+.report-table thead th.report-th-student {
+  position: sticky;
+  left: 0;
+  top: 0;
+  z-index: 6;
+  background: var(--report-header-background);
+  box-shadow: 1px 0 0 var(--input-border);
+  overflow: visible;
+}
 .report-th-student .report-header-button { justify-content: flex-start; }
-.report-header-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report-header-label {
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: 1.2;
+  text-align: center;
+}
+.report-header-main {
+  display: block;
+}
+.report-header-sub {
+  display: block;
+  font-size: 0.85em;
+  font-weight: 600;
+  opacity: 0.85;
+}
 .report-header-button:focus-visible { outline: 2px solid var(--text-light); outline-offset: 2px; }
 .report-column-resizer {
   position: absolute;
@@ -1511,10 +1750,34 @@ defineExpose({
 
 /* Student name header in detail view */
 .report-student-name {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   font-size: 1.5rem;
   font-weight: 700;
   color: var(--text-light);
   margin-bottom: 0.5rem;
+}
+
+.report-student-name .student-class-num {
+  margin-right: 0;
+}
+
+.report-student-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.report-student-cell .student-class-num {
+  margin-right: 0;
+}
+
+.report-student-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Modal-specific styles */
@@ -1588,7 +1851,7 @@ defineExpose({
 
 /* Report table styles */
 .report-table {
-  width: 100%;
+  width: max-content;
   border-collapse: separate;
   border-spacing: 0;
   margin-bottom: 1.5rem;
@@ -1600,31 +1863,32 @@ defineExpose({
 .report-table th,
 .report-table td {
   color: var(--text-light);
-  padding: 0.34rem 0.6rem;
+  padding: 0.34rem 0.5rem;
   text-align: center;
 }
 
 .report-table thead {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 4;
   background: var(--report-surface);
   box-shadow: 0 1px 0 var(--input-border);
   th {
     position: relative;
     box-sizing: border-box;
-    height: 2.7625rem;
-    padding-block: 0.31875rem;
+    height: auto;
+    min-height: 2.7625rem;
+    padding-block: 0.4rem;
     border-right: none;
     border-bottom: 1px solid var(--input-border);
     background: var(--report-header-background);
     color: var(--text-light);
     font-weight: 700;
-    font-size: 1.1rem;
-    text-overflow: ellipsis;
-    overflow: hidden;
-    white-space: nowrap;
-    max-width: 80px;
+    font-size: 0.95rem;
+    white-space: normal;
+    overflow: visible;
+    max-width: none;
+    vertical-align: middle;
   }
 }
 
@@ -1638,7 +1902,6 @@ defineExpose({
 
 .report-table .report-th-student {
   text-align: left;
-  width: 1%;
 }
 
 .report-table tbody td { height: 2.805rem; }
@@ -1651,7 +1914,7 @@ defineExpose({
   box-shadow: 0 -1px 0 var(--input-border);
   position: sticky;
   top: var(--report-header-height, 2.5rem);
-  z-index: 1;
+  z-index: 3;
   background: var(--modal-accent, #e5b82e);
   color: #ffffff;
   font-weight: 700;
@@ -1664,16 +1927,26 @@ defineExpose({
   letter-spacing: 0.04em;
 }
 
+.report-class-label {
+  position: sticky;
+  left: 0.6rem;
+  display: inline-block;
+}
+
 .report-table tbody tr.report-class-header {
   border-top: 2px solid var(--input-border);
 }
 
 .report-th-skill-col {
   text-align: center;
-  width: 1%;
 }
 
 .report-table .report-td-student {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--report-surface);
+  box-shadow: 1px 0 0 var(--input-border);
   text-align: left;
   color: var(--text-light);
   font-size: 1.15rem;
@@ -1688,8 +1961,13 @@ defineExpose({
   background: color-mix(in srgb, var(--surface-muted) 65%, var(--surface));
 }
 
+.report-table tbody tr:not(.report-class-header):nth-child(even) > .report-td-student {
+  background: color-mix(in srgb, var(--surface-muted) 65%, var(--surface));
+}
+
 .report-td-count {
-  overflow-x: auto;
+  overflow: hidden;
+  padding: 0.28rem 0.35rem;
   color: var(--text-light);
   font-weight: 600;
   font-size: 0.85rem;
@@ -1935,10 +2213,27 @@ defineExpose({
 /* Skill cell stats */
 .skill-stats {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-evenly;
+  justify-content: center;
   width: 100%;
-  gap: 1px;
+  gap: 0.35rem 0.6rem;
+}
+
+.cat-pos {
+  color: color-mix(in srgb, #2ea043 80%, var(--text-light));
+  font-weight: 700;
+}
+
+.cat-neg {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.cat-neutral {
+  color: var(--text-muted);
+  display: inline-block;
+  vertical-align: -2px;
 }
 
 .stat-item {
@@ -1990,14 +2285,15 @@ defineExpose({
 
 /* Latest mark */
 .stat-latest {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  aspect-ratio: 1;
-  border-radius: 50%;
+  min-width: 22px;
+  width: auto;
+  max-width: 100%;
+  padding: 0 0.25rem;
+  border-radius: 6px;
   color: var(--text-light);
-  /* background: var(--text-light); */
   flex-shrink: 0;
 }
 
@@ -2052,12 +2348,14 @@ defineExpose({
 }
 
 .report-table tbody tr:not(.report-class-header) {
-  height: 2.7625rem;
+  height: auto;
+  min-height: 2.7625rem;
 }
 
 .report-table tbody tr:not(.report-class-header) > td {
   box-sizing: border-box;
-  height: 2.7625rem;
+  height: auto;
+  min-height: 2.7625rem;
   padding-block: 0.31875rem;
   vertical-align: middle;
 }

@@ -45,6 +45,7 @@ import {
   computeClassNumbersByClass,
   normalizeEventScore,
   compareStudents,
+  computeStudentAreaBudget,
 } from "../lib/studentOrder";
 import {
   BONUS_STAR_MARKER,
@@ -1039,6 +1040,160 @@ const visibleStudentGroups = computed(() => {
       ];
 });
 
+// ── Responsive student pill density (keeps >= 50% height for skills) ──
+const appRootElement = ref(null);
+const topBarElement = ref(null);
+const studentsRowElement = ref(null);
+const studentsCenterElement = ref(null);
+const pillDensityScale = ref(1);
+const studentRowMaxHeight = ref(null);
+let fittingDensity = false;
+let densityRefitPending = false;
+let densityResizeObserver = null;
+
+function measureStudentsContentHeight() {
+  const el = studentsCenterElement.value;
+  if (!el) return 0;
+  if (isGenderSplit.value) {
+    const panes = el.querySelectorAll(".students-gender-pane");
+    if (panes.length) {
+      let maxH = 0;
+      for (const pane of panes) {
+        maxH = Math.max(maxH, pane.scrollHeight);
+      }
+      return maxH;
+    }
+  }
+  return el.scrollHeight;
+}
+
+async function fitStudentPillsToBudget() {
+  if (fittingDensity) {
+    densityRefitPending = true;
+    return;
+  }
+  fittingDensity = true;
+  try {
+    do {
+      densityRefitPending = false;
+      const root = appRootElement.value;
+      const center = studentsCenterElement.value;
+      if (
+        !root ||
+        !center ||
+        currentSkills.value.length === 0 ||
+        visibleStudents.value.length === 0 ||
+        activeModal.value
+      ) {
+        pillDensityScale.value = 1;
+        studentRowMaxHeight.value = null;
+        continue;
+      }
+      const availableHeight =
+        root.clientHeight - (topBarElement.value?.offsetHeight || 56) - 12;
+      const budget = computeStudentAreaBudget(
+        availableHeight,
+        currentSkills.value.length,
+      );
+      if (!budget) {
+        pillDensityScale.value = 1;
+        studentRowMaxHeight.value = null;
+        continue;
+      }
+      studentRowMaxHeight.value = budget;
+      let padY = 24;
+      if (studentsRowElement.value && typeof getComputedStyle === "function") {
+        const cs = getComputedStyle(studentsRowElement.value);
+        padY =
+          (parseFloat(cs.paddingTop) || 0) +
+          (parseFloat(cs.paddingBottom) || 0);
+      }
+      const innerBudget = Math.max(64, budget - padY);
+      await nextTick();
+
+      for (let i = 0; i < 4; i++) {
+        const contentHeight = measureStudentsContentHeight();
+        if (contentHeight <= innerBudget + 2) {
+          if (i === 0 && contentHeight < innerBudget * 0.84 && pillDensityScale.value < 1) {
+            const grown = Math.min(
+              1,
+              Number(
+                (
+                  pillDensityScale.value *
+                  Math.sqrt((innerBudget * 0.92) / Math.max(1, contentHeight))
+                ).toFixed(3),
+              ),
+            );
+            if (grown <= pillDensityScale.value + 0.01) break;
+            const prev = pillDensityScale.value;
+            pillDensityScale.value = grown;
+            await nextTick();
+            if (measureStudentsContentHeight() > innerBudget + 2) {
+              pillDensityScale.value = prev;
+              await nextTick();
+              break;
+            }
+            continue;
+          }
+          break;
+        }
+        if (pillDensityScale.value <= 0.45) break;
+        const shrunk = Math.max(
+          0.45,
+          Number(
+            (
+              pillDensityScale.value *
+              Math.sqrt(innerBudget / contentHeight) *
+              0.96
+            ).toFixed(3),
+          ),
+        );
+        if (shrunk >= pillDensityScale.value - 0.005) break;
+        pillDensityScale.value = shrunk;
+        await nextTick();
+      }
+    } while (densityRefitPending);
+  } finally {
+    fittingDensity = false;
+  }
+}
+
+watch(
+  [
+    () => visibleStudents.value.length,
+    () => currentSkills.value.length,
+    () => preferences.showPhoto,
+    () => preferences.individual,
+    () => preferences.showFirstname,
+    () => preferences.showLastname,
+    () => preferences.showCustomName,
+    isGenderSplit,
+    () => activeModal.value,
+  ],
+  () => {
+    fitStudentPillsToBudget();
+  },
+  { flush: "post" },
+);
+
+watch(
+  appRootElement,
+  (el) => {
+    densityResizeObserver?.disconnect();
+    if (!el || typeof ResizeObserver === "undefined") return;
+    densityResizeObserver = new ResizeObserver(() => {
+      fitStudentPillsToBudget();
+    });
+    densityResizeObserver.observe(el);
+    fitStudentPillsToBudget();
+  },
+  { flush: "post" },
+);
+
+onUnmounted(() => {
+  densityResizeObserver?.disconnect();
+});
+
 // ── Session evaluation stats ──────────────────────────
 const maxSessionCount = computed(() => {
   // Read counts.value explicitly to ensure dependency tracking
@@ -1678,6 +1833,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
 
 <template>
   <div
+    ref="appRootElement"
     class="app-root"
     :aria-busy="loading || savingEvent"
     :class="{
@@ -1688,7 +1844,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
         isTeamModalOpen,
     }"
   >
-    <div class="top-bar">
+    <div ref="topBarElement" class="top-bar">
       <div class="top-bar-left">
         <button
           class="undo-btn"
@@ -2092,7 +2248,14 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
     </div>
 
     <!-- ── PERMANENT STUDENTS ROW ───────────────────────── -->
-    <div class="students-row">
+    <div
+      ref="studentsRowElement"
+      class="students-row"
+      :style="{
+        '--pill-density-scale': pillDensityScale,
+        maxHeight: studentRowMaxHeight ? `${studentRowMaxHeight}px` : undefined,
+      }"
+    >
       <!-- Left zone: filter toggle -->
       <div class="students-row-left">
         <button
@@ -2108,6 +2271,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
 
       <!-- Middle zone: student bubbles -->
       <div
+        ref="studentsCenterElement"
         class="students-row-center"
         :class="{ 'students-row-center--gender-split': isGenderSplit }"
       >
@@ -2404,7 +2568,7 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: calc(6px * var(--pill-density-scale, 1));
   justify-content: center;
   min-width: 0;
 }
@@ -2426,7 +2590,7 @@ textarea {
   align-items: center;
   align-content: flex-start;
   justify-content: center;
-  gap: 6px;
+  gap: calc(6px * var(--pill-density-scale, 1));
   min-width: 0;
   padding: 0 10px;
 }
@@ -3246,12 +3410,19 @@ textarea {
 }
 .students-row {
   max-height: none;
-  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  padding: calc(12px * var(--pill-density-scale, 1)) 15px
+    calc(12px * var(--pill-density-scale, 1) + env(safe-area-inset-bottom));
+}
+@media (pointer: coarse) {
+  .students-row {
+    padding-bottom: max(40px, calc(16px + env(safe-area-inset-bottom)));
+  }
 }
 .students-row-center {
   min-width: 0;
-  max-height: none;
-  overflow: visible;
+  max-height: 100%;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .student-wrapper {
   border-radius: 16px;
@@ -3259,14 +3430,15 @@ textarea {
 .student-bubble {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: calc(0.4rem * var(--pill-density-scale, 1));
   filter: none;
 }
 .student-label {
   background: var(--student-bg);
   color: var(--text-light);
   border-radius: 5px;
-  padding: 0.15rem 0.3rem;
+  padding: calc(0.15rem * var(--pill-density-scale, 1))
+    calc(0.3rem * var(--pill-density-scale, 1));
 }
 .session-drop,
 .absent-zone {
@@ -3417,15 +3589,15 @@ textarea {
 .rubric-column { min-height: 0; min-width: 0; }
 .rubric-column .zone-segment { min-height: 0; flex: 1 1 0; font-size: clamp(0.65rem, 1.8vh, 1.25rem); }
 .student-bubble--photo {
-  height: calc(42px * var(--pill-scale, 1));
+  height: calc(42px * var(--pill-scale, 1) * var(--pill-density-scale, 1));
   padding-block: 0;
   padding-left: 0;
   overflow: hidden;
 }
 .student-bubble--photo :deep(.student-avatar) {
-  width: calc(42px * var(--pill-scale, 1));
-  height: calc(42px * var(--pill-scale, 1));
-  flex: 0 0 calc(42px * var(--pill-scale, 1));
+  width: calc(42px * var(--pill-scale, 1) * var(--pill-density-scale, 1));
+  height: calc(42px * var(--pill-scale, 1) * var(--pill-density-scale, 1));
+  flex: 0 0 calc(42px * var(--pill-scale, 1) * var(--pill-density-scale, 1));
   border-radius: 0;
 }
 .student-bubble--photo :deep(.student-avatar img) {

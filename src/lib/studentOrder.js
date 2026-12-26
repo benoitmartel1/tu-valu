@@ -126,6 +126,23 @@ export function formatClassNumber(num) {
 }
 
 /**
+ * Compute the maximum pixel height allowed for the student pills area so
+ * skill drop zones always retain at least 40% of the usable viewport height
+ * (40/60 split between skill drop zones and student pills).
+ */
+export function computeStudentAreaBudget(availableHeight, skillCount) {
+  if (
+    !availableHeight ||
+    availableHeight <= 0 ||
+    !skillCount ||
+    skillCount <= 0
+  ) {
+    return null;
+  }
+  return Math.max(96, Math.floor(availableHeight * 0.6 + 1e-6));
+}
+
+/**
  * Normalize an observation event onto [0, 1] using reportPercentage (handles
  * numeric, letter, and signed rubric scales uniformly).
  */

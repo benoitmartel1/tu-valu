@@ -11,6 +11,7 @@ import {
   computeClassNumbersByClass,
   compareStudents,
   normalizeEventScore,
+  computeStudentAreaBudget,
 } from "../src/lib/studentOrder.js";
 import { BONUS_STAR_MARKER } from "../src/lib/reportGrades.js";
 
@@ -186,4 +187,13 @@ test("compareStudents supports genderMF and genderFM sorting preserving #classe 
     compareStudents(a, b, { sortBy: "genderFM", classNumbersByClass, contextClassId: "101" }),
   );
   assert.deepEqual(fm.map((s) => s.id), ["f1", "f2", "m1", "m2", "o1"]);
+});
+
+test("computeStudentAreaBudget uses 40/60 split (40% skills, 60% student pills)", () => {
+  assert.equal(computeStudentAreaBudget(800, 0), null);
+  assert.equal(computeStudentAreaBudget(0, 3), null);
+  assert.equal(computeStudentAreaBudget(800, 1), 480);
+  assert.equal(computeStudentAreaBudget(800, 4), 480);
+  assert.equal(computeStudentAreaBudget(800, 6), 480);
+  assert.equal(computeStudentAreaBudget(150, 6), 96);
 });

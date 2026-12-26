@@ -5,11 +5,17 @@ import { supabase } from "../../supabase";
 import { mutate, duplicateRecord } from "../../lib/data";
 import ScalePreview from "../ScalePreview.vue";
 import { gradeScale } from "../../lib/domain";
+import {
+  CATEGORY_MODE_COMBINED,
+  CATEGORY_MODE_SEPARATE,
+  isCategoryCombined,
+} from "../../lib/reportGrades";
 const props = defineProps({ id: String, section: { type: String, default: "scale" } });
 const emit = defineEmits(["changed", "duplicated"]);
 const skill = ref(null),
   modifiers = ref(true),
   categories = ref("Respect\nEsprit sportif\nEffort"),
+  categoryCombineAvg = ref(false),
   error = ref(""),
   busy = ref(true),
   hasHistory = ref(false);
@@ -77,8 +83,10 @@ onMounted(async () => {
         letterStep.value = Math.max(1, letterGrades.value.indexOf(skill.value.scale[1]) - letterGrades.value.indexOf(skill.value.scale[0]));
       }
     }
-    if (skill.value.grading_mode === "category")
+    if (skill.value.grading_mode === "category") {
       categories.value = skill.value.scale.join("\n");
+      categoryCombineAvg.value = isCategoryCombined(skill.value);
+    }
     if (skill.value.grading_mode === "rubric")
       categories.value = skill.value.criteria.join("\n");
     const events = await mutate(
@@ -113,6 +121,12 @@ function onMaxObservationsInputChange() {
   save();
 }
 
+function setCategoryCombine(combined) {
+  if (!skill.value || skill.value.grading_mode !== "category") return;
+  categoryCombineAvg.value = combined;
+  save(false);
+}
+
 async function save(changeScale = false) {
   busy.value = true;
   error.value = "";
@@ -127,6 +141,13 @@ async function save(changeScale = false) {
       grading_mode: skill.value.grading_mode,
       max_observations: normalizedMax,
     };
+    if (values.grading_mode === "category") {
+      values.criteria = [
+        categoryCombineAvg.value
+          ? CATEGORY_MODE_COMBINED
+          : CATEGORY_MODE_SEPARATE,
+      ];
+    }
     if (changeScale) {
       if (values.grading_mode === "letter")
         values.scale = [...letterScale.value];
@@ -240,6 +261,27 @@ defineExpose({ duplicate, busy });
         @change="save(true)"
       ></textarea>
     </label>
+    <div v-if="skill.grading_mode === 'category'" class="category-avg-mode">
+      <span>Moyenne dans Stats</span>
+      <div class="category-avg-buttons" role="group" aria-label="Moyenne dans Stats">
+        <button
+          type="button"
+          class="category-avg-btn"
+          :aria-pressed="!categoryCombineAvg"
+          @click="setCategoryCombine(false)"
+        >
+          Séparée par observation
+        </button>
+        <button
+          type="button"
+          class="category-avg-btn"
+          :aria-pressed="categoryCombineAvg"
+          @click="setCategoryCombine(true)"
+        >
+          Combinée
+        </button>
+      </div>
+    </div>
     <slot name="scale" :skill="skill" />
     </div>
     <div v-show="section === 'info'" id="skill-panel-info" role="tabpanel" aria-labelledby="skill-tab-info" class="skill-options-panel">
@@ -336,5 +378,32 @@ defineExpose({ duplicate, busy });
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.category-avg-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.category-avg-mode > span {
+  font-size: 0.9rem;
+  color: var(--text-light);
+}
+.category-avg-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.category-avg-btn {
+  flex: 1 1 auto;
+  border: none !important;
+  border-radius: 24px !important;
+  padding: 0.6rem 0.9rem !important;
+  background: var(--surface-muted) !important;
+  color: var(--text-light) !important;
+  font-weight: 600;
+}
+.category-avg-btn[aria-pressed="true"] {
+  background: var(--class-accent, #5599e0) !important;
+  color: #ffffff !important;
 }
 </style>

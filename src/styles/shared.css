@@ -32,28 +32,31 @@
 /* Live session bubbles */
 .student-bubble,
 .student-bubble-preview {
-  font-size: calc(1.1rem * var(--pill-scale, 1));
-  padding: calc(8px * var(--pill-scale, 1)) calc(18px * var(--pill-scale, 1));
+  --effective-pill-scale: calc(
+    var(--pill-scale, 1) * var(--pill-density-scale, 1)
+  );
+  font-size: calc(1.1rem * var(--effective-pill-scale));
+  padding: calc(8px * var(--effective-pill-scale))
+    calc(18px * var(--effective-pill-scale));
   transition:
     opacity 0.28s ease,
-    background-color 0.28s ease,
-    font-size 0.22s ease,
-    padding 0.22s ease,
-    height 0.22s ease;
+    background-color 0.28s ease;
 }
 
 .student-class-num {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  vertical-align: middle;
   min-width: 1.85rem;
-  padding: 0.08rem 0.42rem;
+  padding: 0.14rem 0.42rem;
   margin-right: 0.45rem;
   border-radius: 999px;
   background: color-mix(in srgb, var(--text-light) 12%, transparent);
   color: inherit;
   font-size: 0.82rem;
   font-weight: 700;
+  line-height: 1.2;
   opacity: 0.85;
   flex-shrink: 0;
 }

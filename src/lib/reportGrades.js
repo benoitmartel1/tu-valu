@@ -1,6 +1,76 @@
 import { gradeSnapshot, numericGrade, displayGrade, LETTERS } from "./domain.js";
 export const REPORT_LETTERS = ["E", ...LETTERS];
 export const BONUS_STAR_MARKER = "★";
+export const CATEGORY_MODE_COMBINED = "__combined__";
+export const CATEGORY_MODE_SEPARATE = "__separate__";
+
+export function isCategoryCombined(skill) {
+  return (
+    Array.isArray(skill?.criteria) &&
+    skill.criteria.includes(CATEGORY_MODE_COMBINED)
+  );
+}
+
+export function categoryEventSign(event) {
+  if (event?.criterion === "+1" || event?.level === "+1") return 1;
+  if (event?.criterion === "-1" || event?.level === "-1") return -1;
+  return null;
+}
+
+export function categoryEventName(event) {
+  if (
+    (event?.level === "+1" || event?.level === "-1") &&
+    event?.criterion
+  ) {
+    return String(event.criterion);
+  }
+  return String(event?.level || "");
+}
+
+export function categorySummary(events, mode = "original") {
+  let positives = 0;
+  let negatives = 0;
+  for (const event of events || []) {
+    if (!event || event.level === "abs") continue;
+    const sign = categoryEventSign(event);
+    if (sign === 1) positives += 1;
+    else if (sign === -1) negatives += 1;
+  }
+  const total = positives + negatives;
+  const net = positives - negatives;
+  const percent = total > 0 ? (positives / total) * 100 : null;
+  let label = "—";
+  if (total > 0) {
+    if (mode === "percent") label = reportGradeLabel(percent, "percent");
+    else if (mode === "letter") label = reportGradeLabel(percent, "letter");
+    else label = net > 0 ? `+${net}` : net < 0 ? `−${Math.abs(net)}` : "0";
+  }
+  return { positives, negatives, total, net, percent, label };
+}
+
+export function categoryBreakdown(events) {
+  const map = new Map();
+  for (const event of events || []) {
+    if (!event || event.level === "abs") continue;
+    const name = categoryEventName(event);
+    if (!name) continue;
+    if (!map.has(name)) {
+      map.set(name, { name, positives: 0, negatives: 0, total: 0, net: 0 });
+    }
+    const entry = map.get(name);
+    const sign = categoryEventSign(event);
+    if (sign === 1) {
+      entry.positives += 1;
+      entry.total += 1;
+      entry.net += 1;
+    } else if (sign === -1) {
+      entry.negatives += 1;
+      entry.total += 1;
+      entry.net -= 1;
+    }
+  }
+  return [...map.values()];
+}
 
 export function isBonusStarEvent(event) {
   return String(event?.comment || "").trim() === BONUS_STAR_MARKER;
@@ -39,6 +109,13 @@ export function reportPercentage(event, skill) {
   if (max <= min) return null;
   return Math.max(0, Math.min(100, (value - min) / (max - min) * 100));
 }
+export function gradeTone(percent) {
+  if (percent == null || !Number.isFinite(percent)) return "";
+  if (percent >= 80) return "pos";
+  if (percent >= 60) return "mid";
+  return "neg";
+}
+
 export function reportGradeLabel(value, mode, skill) {
   if (value == null) return "—";
   if (mode === "percent") return String(Math.ceil(value - 1e-9));
