@@ -2,7 +2,7 @@
 import { resizeReportColumns } from "../../lib/reportColumns.js";
 import LoadingPopup from "../popup/LoadingPopup.vue";
 import { ref, computed, watch, onMounted } from "vue";
-import { ChevronUp, Download, ChevronLeft, Eye, User, Hash, Percent, CaseUpper } from "@lucide/vue";
+import { ChevronUp, Download, ChevronLeft, Eye, Star, User, Hash, Percent, CaseUpper } from "@lucide/vue";
 import { allRows, downloadCsv } from "../../lib/data";
 import {
   csvText,
@@ -15,7 +15,14 @@ import {
   getStudentClassNumber,
 } from "../../lib/studentOrder";
 import { supabase } from "../../supabase";
-import { reportPercentage, reportGradeLabel, reportEventLabel } from "../../lib/reportGrades";
+import {
+  reportPercentage,
+  reportGradeLabel,
+  reportEventLabel,
+  isBonusStarEvent,
+  formatEventComment,
+  BONUS_STAR_MARKER,
+} from "../../lib/reportGrades";
 import { useUserFilter } from "../../stores/userFilters";
 import EvaluationMarks from "../EvaluationMarks.vue";
 
@@ -163,6 +170,8 @@ const reportSortOptions = computed(() => {
     { value: "firstname", label: "Prénom" },
     { value: "lastname", label: "Nom" },
     { value: "ability", label: "Niveau d’habileté" },
+    { value: "genderMF", label: "M / F" },
+    { value: "genderFM", label: "F / M" },
   ];
   if (props.teamsActive && props.teams.length > 0) {
     opts.push({ value: "team", label: "Équipe" });
@@ -204,13 +213,42 @@ function compareReportStudents(a, b, contextClassId = null) {
   };
   if (skillSort.value) {
     const { skillId, direction } = skillSort.value;
+    const skill = reportSkill(skillId);
     const numericValue = (student) => {
-      const events = getStudentEvents(student.id).filter(event => event.skill_id === skillId);
-      const latest = [...events].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
-      const value = latest ? reportNumericGrade(latest, reportSkill(skillId)) : null;
+      const events = getStudentEvents(student.id).filter(
+        (event) => event.skill_id === skillId && event.level !== "abs",
+      );
+      if (!events.length) return null;
+      if (skill?.grading_mode === "category") {
+        const signed = events.filter(
+          (e) =>
+            e.criterion === "+1" ||
+            e.criterion === "-1" ||
+            e.level === "+1" ||
+            e.level === "-1",
+        );
+        if (!signed.length) return null;
+        return signed.reduce((sum, e) => {
+          const sign =
+            e.criterion === "+1" || e.level === "+1" ? 1 : -1;
+          return sum + sign;
+        }, 0);
+      }
+      const latest = [...events].sort(
+        (a, b) => new Date(b.created_at) - new Date(a.created_at),
+      )[0];
+      const value = reportNumericGrade(latest, skill);
       if (value == null || value === "abs" || value === "") return null;
       const number = Number(value);
-      return Number.isFinite(number) ? number : null;
+      if (!Number.isFinite(number)) return null;
+      const isOriginal = !conversion.value || conversion.value === "original";
+      const hasLatestStar = isBonusStarEvent(latest);
+      const hasAnyStar = events.some(isBonusStarEvent);
+      return (
+        number +
+        (isOriginal && hasLatestStar ? 0.5 : 0) +
+        (hasAnyStar ? 0.001 : 0)
+      );
     };
     const av = numericValue(a);
     const bv = numericValue(b);
@@ -431,6 +469,12 @@ function studentSkillHasOnlyAbs(studentId, skillId) {
     (e) => e.skill_id === skillId,
   );
   return events.length > 0 && events.every((event) => event.level === "abs");
+}
+
+function studentSkillHasBonusStar(studentId, skillId) {
+  return getStudentEvents(studentId).some(
+    (e) => e.skill_id === skillId && isBonusStarEvent(e),
+  );
 }
 
 function studentSkillLast(studentId, skillId) {
@@ -678,7 +722,9 @@ function exportLatestReport() {
       ...orderedStudents.map((s) => [
         ...studentColumns(s),
         ...skills.flatMap((sk) => [
-          studentSkillLast(s.id, sk.id) ?? "",
+          studentSkillLast(s.id, sk.id)
+            ? `${studentSkillLast(s.id, sk.id)}${studentSkillHasBonusStar(s.id, sk.id) ? ` ${BONUS_STAR_MARKER}` : ""}`
+            : "",
           studentSkillAvg(s.id, sk.id) ?? "",
         ]),
       ]),
@@ -708,11 +754,13 @@ function exportAllReport() {
           ...studentColumns(students.get(e.student_id)),
           props.classes.find((c) => c.id === e.class_id)?.name || "",
           skills.get(e.skill_id).name,
-          formatReportEvent(e),
+          `${formatReportEvent(e)}${isBonusStarEvent(e) ? ` ${BONUS_STAR_MARKER}` : ""}`,
           e.created_at,
           e.observer_name || "Inconnu",
           e.user_id || "",
-          e.comment || "",
+          isBonusStarEvent(e)
+            ? "Étoile — Dépasse les attentes"
+            : formatEventComment(e),
         ]),
     ]),
   );
@@ -823,8 +871,16 @@ defineExpose({
                       reportData.skills.find((sk) => sk.id === event.skill_id)
                         ?.name
                     }}
-                    · {{ formatReportEvent(event) }} · {{ event.observer_name || "Inconnu" }}
-                    <span v-if="event.comment">— {{ event.comment }}</span>
+                    · {{ formatReportEvent(event) }}
+                    <Star
+                      v-if="isBonusStarEvent(event)"
+                      :size="13"
+                      fill="currentColor"
+                      class="report-star-icon"
+                      aria-label="Étoile"
+                    />
+                    · {{ event.observer_name || "Inconnu" }}
+                    <span v-if="formatEventComment(event)">— {{ formatEventComment(event) }}</span>
                   </p>
                 </details>
                 <!-- Student name header -->
@@ -1018,7 +1074,18 @@ defineExpose({
                                 reportSelectedStudent.id,
                                 skill.id,
                               )
-                            }}</span>
+                            }}<Star
+                                v-if="
+                                  studentSkillHasBonusStar(
+                                    reportSelectedStudent.id,
+                                    skill.id,
+                                  )
+                                "
+                                :size="13"
+                                fill="currentColor"
+                                class="report-star-icon"
+                                aria-label="Étoile"
+                              /></span>
                           </span>
                           <span class="stat-group">
                             <span class="stat-item"
@@ -1087,6 +1154,13 @@ defineExpose({
                       >
                         <template v-if="event.skill_id === skill.id">
                           {{ formatReportEvent(event) }}
+                          <Star
+                            v-if="isBonusStarEvent(event)"
+                            :size="13"
+                            fill="currentColor"
+                            class="report-star-icon"
+                            aria-label="Étoile"
+                          />
                         </template>
                         <span v-else class="stats-na">—</span>
                       </td>
@@ -1991,6 +2065,14 @@ defineExpose({
 .stats-na--empty {
   display: block;
   height: 2.5rem;
+}
+
+.report-star-icon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-left: 0.2rem;
+  color: var(--bonus-star-color, #f2cc60);
+  flex-shrink: 0;
 }
 </style>
 

@@ -14,7 +14,8 @@
   --stadium-yellow: #2c323a;
   --team-gray: #3a424c;
   --student-bg: #214e75;
-  --priority-color: #f2cc60;
+  --priority-color: #ff7b3a;
+  --bonus-star-color: #f2cc60;
   --accent: #2673dd;
   --danger: #ff7b72;
 }
@@ -33,7 +34,8 @@
   --stadium-yellow: #dce3eb;
   --team-gray: #d2dae4;
   --student-bg: #bfddfa;
-  --priority-color: #9a6700;
+  --priority-color: #d9480f;
+  --bonus-star-color: #b58105;
   --accent: #2673dd;
   --danger: #b42318;
 }

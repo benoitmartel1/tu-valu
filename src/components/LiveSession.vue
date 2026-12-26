@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, nextTick, watch } from "vue";
 import {
   Users,
   Cake,
-  Star,
+  Flame,
   EyeOff,
   Sun,
   Moon,
@@ -46,6 +46,10 @@ import {
   normalizeEventScore,
   compareStudents,
 } from "../lib/studentOrder";
+import {
+  BONUS_STAR_MARKER,
+  isBonusStarEvent,
+} from "../lib/reportGrades";
 import {
   buildTeamInventory,
   isBatchExpired,
@@ -222,7 +226,7 @@ const visibleStudents = computed(() =>
 );
 const specialRoster = ref(null);
 const specialRosterError = ref("");
-const specialRosterIcon = computed(() => ({ hidden: EyeOff, priority: Star, absent: HatGlasses })[specialRoster.value]);
+const specialRosterIcon = computed(() => ({ hidden: EyeOff, priority: Flame, absent: HatGlasses })[specialRoster.value]);
 const specialRosterLabel = computed(() => ({ hidden: "Élèves retirés", priority: "Élèves prioritaires", absent: "Élèves absents" })[specialRoster.value]);
 const specialRosterStudents = computed(() => allStudents.value.filter((student) =>
   specialRoster.value === "hidden" ? hiddenStudents.value.has(student.id)
@@ -756,13 +760,14 @@ const hoveredSkillId = ref(null);
 const dropFlash = ref(null); // skillId that just received a drop
 const hoveredCriterion = ref(null);
 const hoveredLevel = ref(null); // level label being hovered within a zone
+const hoveredBonusStar = ref(false);
 const hoveredSpecial = ref(null);
 const hoveredAbsent = ref(false); // whether drag is over the absent zone
 
 // ── Students row filter state ─────────────────────────
 const filterPanelOpen = ref(false);
 const userMenuOpen = ref(false);
-const VALID_SORTS = ["classNumber", "firstname", "lastname", "ability", "team"];
+const VALID_SORTS = ["classNumber", "firstname", "lastname", "ability", "genderMF", "genderFM", "team"];
 const rawSavedSort = localStorage.getItem("tu_sort_by");
 const normalizedSavedSort = rawSavedSort === "skill" ? "ability" : rawSavedSort;
 const sortBy = ref(
@@ -947,6 +952,30 @@ const maxScopedCount = computed(() => {
   return max;
 });
 
+const scopedBonusStarCounts = computed(() => {
+  const map = {};
+  const onlyToday = traceScope.value === "today";
+  const activeSkillSet = new Set(currentSkills.value.map((s) => s.id));
+  for (const ev of sessionEvents.value) {
+    if (!activeSkillSet.has(ev.skill_id)) continue;
+    if (onlyToday && !isTodayEvent(ev.created_at)) continue;
+    if (!isBonusStarEvent(ev)) continue;
+    map[ev.student_id] = (map[ev.student_id] || 0) + 1;
+  }
+  return map;
+});
+
+const maxEffectiveScopedCount = computed(() => {
+  let max = 0;
+  for (const s of cohortStudents.value) {
+    const eff =
+      (scopedStudentCounts.value[s.id] || 0) +
+      (scopedBonusStarCounts.value[s.id] || 0) * 0.75;
+    max = Math.max(max, eff);
+  }
+  return max;
+});
+
 const studentEvalScoreMap = computed(() => {
   const skillById = new Map(currentSkills.value.map((sk) => [sk.id, sk]));
   const sums = {};
@@ -981,6 +1010,33 @@ const sortContext = computed(() => ({
 const sortedStudents = computed(() => {
   const ctx = sortContext.value;
   return [...currentStudents.value].sort((a, b) => compareStudents(a, b, ctx));
+});
+
+const isGenderSplit = computed(() => {
+  if (sortBy.value !== "genderMF" && sortBy.value !== "genderFM") return false;
+  const hasMale = visibleStudents.value.some((s) => s.gender === "M");
+  const hasFemale = visibleStudents.value.some((s) => s.gender === "F");
+  return hasMale && hasFemale;
+});
+
+const visibleStudentGroups = computed(() => {
+  if (!isGenderSplit.value) {
+    return [{ key: "all", students: visibleStudents.value }];
+  }
+  const males = visibleStudents.value.filter((s) => s.gender === "M");
+  const females = visibleStudents.value.filter((s) => s.gender === "F");
+  const others = visibleStudents.value.filter(
+    (s) => s.gender !== "M" && s.gender !== "F",
+  );
+  return sortBy.value === "genderMF"
+    ? [
+        { key: "M", students: males },
+        { key: "F", students: [...females, ...others] },
+      ]
+    : [
+        { key: "F", students: females },
+        { key: "M", students: [...males, ...others] },
+      ];
 });
 
 // ── Session evaluation stats ──────────────────────────
@@ -1039,7 +1095,9 @@ function hasUsedLevel(studentId, skillId, level) {
 const studentVisualMap = computed(() => {
   const map = {};
   const countsMap = scopedStudentCounts.value;
+  const bonusMap = scopedBonusStarCounts.value;
   const max = maxScopedCount.value;
+  const maxEff = maxEffectiveScopedCount.value;
   const evalScores = studentEvalScoreMap.value;
 
   const hasAnyModulationData = cohortStudents.value.some(
@@ -1054,13 +1112,15 @@ const studentVisualMap = computed(() => {
 
   for (const s of cohortStudents.value) {
     const count = countsMap[s.id] || 0;
+    const bonusCount = bonusMap[s.id] || 0;
+    const effectiveCount = count + bonusCount * 0.75;
 
-    // 1. Pronounced darkening right from the 1st trace
+    // 1. Pronounced darkening right from the 1st trace (bonus stars darken further)
     let colorKeep = 100;
     let wrapperOpacity = 1;
-    if (count > 0) {
-      const step = 1 - Math.pow(0.55, count); // 1→0.45, 2→0.70, 3→0.83, 4→0.91
-      const rel = max > 0 ? count / max : 0;
+    if (effectiveCount > 0) {
+      const step = 1 - Math.pow(0.55, effectiveCount); // 1→0.45, 2→0.70, 3→0.83, 4→0.91
+      const rel = maxEff > 0 ? effectiveCount / maxEff : 0;
       const d = Math.min(1, 0.75 * step + 0.25 * rel);
       colorKeep = Math.max(16, Math.round((1 - d * 0.8) * 100));
       wrapperOpacity = Number(Math.max(0.32, 1 - d * 0.64).toFixed(3));
@@ -1087,7 +1147,8 @@ const studentVisualMap = computed(() => {
             ? 0
             : 0.45 * (count / Math.max(1, max)) +
               0.55 * Math.min(1, count / 4);
-        lessGaze = Math.max(0, Math.min(1, 0.55 * ability + 0.45 * freq));
+        const starBoost = bonusCount > 0 ? Math.min(0.25, bonusCount * 0.18) : 0;
+        lessGaze = Math.max(0, Math.min(1, 0.55 * ability + 0.45 * freq + starBoost));
       }
 
       scale = Number(
@@ -1127,7 +1188,8 @@ function onDragMove(e) {
   hoveredSkillId.value = zone ? zone.dataset.skillId : null;
   hoveredCriterion.value = el?.closest("[data-criterion]")?.dataset.criterion || null;
   const seg = el?.closest("[data-level]");
-  hoveredLevel.value = el?.closest("[data-bonus-star]") ? null : seg ? seg.dataset.level : null;
+  hoveredBonusStar.value = !!el?.closest("[data-bonus-star]");
+  hoveredLevel.value = seg ? seg.dataset.level : null;
   console.log(
     hoveredLevel.value
       ? `Hovering level: ${hoveredLevel.value}`
@@ -1149,6 +1211,7 @@ function onDragCancel() {
   hoveredSkillId.value = null;
   hoveredLevel.value = null;
   hoveredCriterion.value = null;
+  hoveredBonusStar.value = false;
   hoveredAbsent.value = false;
   hoveredSpecial.value = null;
 }
@@ -1200,8 +1263,14 @@ async function onDragEnd() {
     : null;
   const skillId = hoveredSkillId.value,
     level = hoveredLevel.value;
+  const criterion =
+    hoveredCriterion.value ||
+    target?.closest("[data-criterion]")?.getAttribute("data-criterion") ||
+    null;
+  const isBonusStar =
+    hoveredBonusStar.value || !!target?.closest("[data-bonus-star]");
   onDragCancel();
-  if (!active || savingEvent.value || target?.closest("[data-bonus-star]")) return;
+  if (!active || savingEvent.value) return;
   const student = active.student;
   if (target?.closest("[data-priority-zone]")) {
     priorities.value = {
@@ -1227,7 +1296,12 @@ async function onDragEnd() {
       throw new Error(
         "Le nombre maximal de traces est atteint pour cette habileté.",
       );
-    let comment = null;
+    const isCategory = skill.grading_mode === "category";
+    // The DB trigger checks that `level` is in `tu_skills.scale`.
+    // For category skills, `scale` holds category names, so store the sign in `criterion`.
+    const eventLevel = isCategory ? String(criterion || level) : String(level);
+    const eventCriterion = isCategory ? String(level) : criterion;
+    const comment = isBonusStar && !isCategory ? BONUS_STAR_MARKER : null;
 
     const { data, error } = await supabase
       .from("tu_session_events")
@@ -1240,13 +1314,11 @@ async function onDragEnd() {
         evaluation_id: skill.evaluation_id,
         student_id: student.id,
         skill_id: skill.id,
-        level: String(level),
+        level: eventLevel,
         user_id: userId.value,
         grading_snapshot: gradeSnapshot(skill),
         comment,
-        criterion:
-          target?.closest("[data-criterion]")?.getAttribute("data-criterion") ||
-          null,
+        criterion: eventCriterion,
         team_id: teamsActive.value
           ? studentTeamMap.value[student.id] || null
           : null,
@@ -1254,10 +1326,15 @@ async function onDragEnd() {
       .select("id")
       .single();
     if (error) throw error;
+    const displayLevel = isCategory
+      ? `${eventLevel} ${eventCriterion === "+1" ? "+" : "−"}`
+      : comment === BONUS_STAR_MARKER
+        ? `${eventLevel} ${BONUS_STAR_MARKER}`
+        : eventLevel;
     const confirmationDetails = {
       studentName: formatStudentName(student),
       skillName: skill.name,
-      level,
+      level: displayLevel,
     };
     actionHistory.value.push({
       studentId: student.id,
@@ -1747,7 +1824,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
           @click="openSpecialRoster('hidden')"><EyeOff :size="22" /></button>
         <button type="button" class="special-drop session-drop" :class="{ 'special-drop--hover': hoveredSpecial === 'priority' }" @pointerenter="hoveredSpecial = 'priority'" @pointerleave="hoveredSpecial = null" data-priority-zone
           title="Élèves prioritaires" aria-label="Élèves prioritaires" :aria-expanded="specialRoster === 'priority'"
-          @click="openSpecialRoster('priority')"><Star :size="22" /></button>
+          @click="openSpecialRoster('priority')"><Flame :size="22" /></button>
         <button type="button" class="special-drop session-drop" :class="{ 'special-drop--hover': hoveredSpecial === 'absent' }" @pointerenter="hoveredSpecial = 'absent'" @pointerleave="hoveredSpecial = null" data-absent-zone
           title="Élèves absents" aria-label="Élèves absents" :aria-expanded="specialRoster === 'absent'"
           @click="openSpecialRoster('absent')"><HatGlasses :size="22" /></button>
@@ -1828,11 +1905,24 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
                   :data-criterion="criterion"
                   :class="{
                     'segment-hover':
-                      hoveredSkillId === skill.id &&
-                      hoveredLevel === String(value),
+                      String(hoveredSkillId) === String(skill.id) &&
+                      hoveredLevel === String(value) &&
+                      hoveredCriterion === String(criterion) &&
+                      !hoveredBonusStar,
                   }"
                 >
-                  <BonusStarZone v-if="isMaximumLevel(skill, value)" />
+                  <BonusStarZone
+                    v-if="isMaximumLevel(skill, value)"
+                    :active="
+                      Boolean(
+                        drag &&
+                        hoveredBonusStar &&
+                        String(hoveredSkillId) === String(skill.id) &&
+                        String(hoveredLevel) === String(value) &&
+                        hoveredCriterion === String(criterion),
+                      )
+                    "
+                  />
                   {{ Number(value) > 0 ? "+" : "" }}{{ value }}
                 </div>
               </div>
@@ -1849,7 +1939,8 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
                 :class="{
                   'segment-hover':
                     String(hoveredSkillId) === String(skill.id) &&
-                    String(hoveredLevel) === String(level),
+                    String(hoveredLevel) === String(level) &&
+                    !hoveredBonusStar,
                   'segment-used': hasUsedLevel(
                     drag?.student?.id,
                     skill.id,
@@ -1859,7 +1950,17 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
                 :data-skill-id="skill.id"
                 :data-level="level"
               >
-                <BonusStarZone v-if="isMaximumLevel(skill, level)" />
+                <BonusStarZone
+                  v-if="isMaximumLevel(skill, level)"
+                  :active="
+                    Boolean(
+                      drag &&
+                      hoveredBonusStar &&
+                      String(hoveredSkillId) === String(skill.id) &&
+                      String(hoveredLevel) === String(level),
+                    )
+                  "
+                />
                 {{ level }}
                 <span
                   v-if="
@@ -2006,51 +2107,60 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
       </div>
 
       <!-- Middle zone: student bubbles -->
-      <div class="students-row-center">
+      <div
+        class="students-row-center"
+        :class="{ 'students-row-center--gender-split': isGenderSplit }"
+      >
         <template v-if="currentStudents.length > 0">
           <div
-            v-for="student in visibleStudents"
-            :key="student.id"
-            class="student-wrapper"
-            :class="{ 'is-ghost': drag?.student?.id === student.id }"
-            :data-student-id="student.id"
-            :style="{
-              opacity: studentWrapperOpacity(student.id),
-              '--student-color-keep': studentColorKeep(student.id),
-              '--pill-scale': studentPillScale(student.id),
-              '--student-ink': '#ffffff',
-              outline: priorities[student.id]
-                ? `${priorities[student.id] + 1}px solid var(--priority-color)`
-                : 'none',
-            }"
-            @pointerdown="onDragStart($event, student)"
+            v-for="group in visibleStudentGroups"
+            :key="group.key"
+            :class="isGenderSplit ? 'students-gender-pane' : 'students-flat-pane'"
           >
             <div
-              class="student-bubble"
-              :class="{ 'student-bubble--photo': preferences.showPhoto }"
-              :style="getStudentTeamPillStyle(student.id)"
+              v-for="student in group.students"
+              :key="student.id"
+              class="student-wrapper"
+              :class="{ 'is-ghost': drag?.student?.id === student.id }"
+              :data-student-id="student.id"
+              :style="{
+                opacity: studentWrapperOpacity(student.id),
+                '--student-color-keep': studentColorKeep(student.id),
+                '--pill-scale': studentPillScale(student.id),
+                '--student-ink': '#ffffff',
+                outline: priorities[student.id]
+                  ? `${priorities[student.id] + 1}px solid var(--priority-color)`
+                  : 'none',
+              }"
+              @pointerdown="onDragStart($event, student)"
             >
-              <StudentAvatar v-if="preferences.showPhoto" :student="student" />
-              <span v-if="formatStudentName(student)" class="student-label">{{
-                formatStudentName(student)
-              }}</span>
-              <span v-else-if="!preferences.showPhoto">{{
-                getInitials(student.firstname, student.lastname)
-              }}</span>
-              <button
-                v-if="priorities[student.id]"
-                class="priority-reduce"
-                title="Réduire la priorité"
-                @pointerdown.stop
-                @click.stop="
-                  priorities = {
-                    ...priorities,
-                    [student.id]: Math.max(0, priorities[student.id] - 1),
-                  }
-                "
+              <div
+                class="student-bubble"
+                :class="{ 'student-bubble--photo': preferences.showPhoto }"
+                :style="getStudentTeamPillStyle(student.id)"
               >
-                <Star :size="16" />{{ priorities[student.id] }}
-              </button>
+                <StudentAvatar v-if="preferences.showPhoto" :student="student" />
+                <span v-if="formatStudentName(student)" class="student-label">{{
+                  formatStudentName(student)
+                }}</span>
+                <span v-else-if="!preferences.showPhoto">{{
+                  getInitials(student.firstname, student.lastname)
+                }}</span>
+                <button
+                  v-if="priorities[student.id]"
+                  class="priority-reduce"
+                  title="Réduire la priorité"
+                  @pointerdown.stop
+                  @click.stop="
+                    priorities = {
+                      ...priorities,
+                      [student.id]: Math.max(0, priorities[student.id] - 1),
+                    }
+                  "
+                >
+                  <Flame :size="16" />{{ priorities[student.id] }}
+                </button>
+              </div>
             </div>
           </div>
         </template>
@@ -2084,7 +2194,7 @@ watch([liveScreenElement, currentSkills], ([screen], _old, onCleanup) => {
                   }
                 "
               >
-                <Star :size="16" />{{ priorities[student.id] }}
+                <Flame :size="16" />{{ priorities[student.id] }}
               </button>
             </div>
           </div>
@@ -2297,6 +2407,37 @@ textarea {
   gap: 6px;
   justify-content: center;
   min-width: 0;
+}
+
+.students-flat-pane {
+  display: contents;
+}
+
+.students-row-center--gender-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0;
+  align-items: start;
+}
+
+.students-gender-pane {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 10px;
+}
+
+.students-gender-pane:first-child {
+  padding-left: 0;
+  border-right: 1px solid color-mix(in srgb, var(--border-color) 45%, transparent);
+}
+
+.students-gender-pane:last-child {
+  padding-right: 0;
 }
 
 .students-row-left {

@@ -1,5 +1,5 @@
 import { belongsTo } from "./domain.js";
-import { reportPercentage } from "./reportGrades.js";
+import { reportPercentage, isBonusStarEvent } from "./reportGrades.js";
 
 function localeCmp(a, b) {
   return String(a || "").localeCompare(String(b || ""), "fr-FR", {
@@ -130,6 +130,7 @@ export function formatClassNumber(num) {
  * numeric, letter, and signed rubric scales uniformly).
  */
 export function normalizeEventScore(event, skill) {
+  if (isBonusStarEvent(event)) return 1.15;
   const pct = reportPercentage(event, skill);
   if (pct == null || !Number.isFinite(pct)) return null;
   return Math.max(0, Math.min(1, pct / 100));
@@ -138,7 +139,7 @@ export function normalizeEventScore(event, skill) {
 /**
  * Unified student comparator shared across Evaluation, Classes, Stats, and Teams.
  *
- * sortBy: 'classNumber' | 'firstname' | 'lastname' | 'ability' | 'team'
+ * sortBy: 'classNumber' | 'firstname' | 'lastname' | 'ability' | 'genderMF' | 'genderFM' | 'team'
  */
 export function compareStudents(a, b, options = {}) {
   const {
@@ -220,6 +221,17 @@ export function compareStudents(a, b, options = {}) {
     }
     const lCmp = localeCmp(lastA, lastB);
     if (lCmp !== 0 && lastA && lastB) return lCmp;
+    return compareByClassNum();
+  }
+
+  if (sortBy === "genderMF" || sortBy === "genderFM") {
+    const rank = (s) => {
+      const g = String(s?.gender || "").trim().toUpperCase();
+      if (sortBy === "genderMF") return g === "M" ? 0 : g === "F" ? 1 : 2;
+      return g === "F" ? 0 : g === "M" ? 1 : 2;
+    };
+    const rDiff = rank(a) - rank(b);
+    if (rDiff !== 0) return rDiff;
     return compareByClassNum();
   }
 

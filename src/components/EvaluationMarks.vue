@@ -1,5 +1,7 @@
 <script setup>
 import { computed } from "vue";
+import { Star } from "@lucide/vue";
+import { isBonusStarEvent } from "../lib/reportGrades.js";
 
 const props = defineProps({
   events: { type: Array, required: true },
@@ -23,16 +25,37 @@ const displayMark = event => props.formatEvent && event ? props.formatEvent(even
 <template>
   <div class="evaluation-marks" :class="{ 'evaluation-marks--history': history.length > 0 }">
     <span v-if="history.length" class="evaluation-history" aria-label="Évaluations précédentes">
-      <span v-for="event in history" :key="event.id" class="evaluation-mark">{{
-        displayMark(event)
-      }}</span>
+      <span
+        v-for="event in history"
+        :key="event.id"
+        class="evaluation-mark"
+        :class="{ 'evaluation-mark--star': isBonusStarEvent(event) }"
+      >
+        <span>{{ displayMark(event) }}</span>
+        <Star
+          v-if="isBonusStarEvent(event)"
+          :size="13"
+          fill="currentColor"
+          class="evaluation-star-icon"
+          aria-label="Étoile"
+        />
+      </span>
     </span>
     <strong
       class="evaluation-mark evaluation-latest"
+      :class="{ 'evaluation-mark--star': latest && isBonusStarEvent(latest) }"
       aria-label="Dernière évaluation"
       title="Dernière évaluation"
-      >{{ displayMark(latest) }}</strong
     >
+      <span>{{ displayMark(latest) }}</span>
+      <Star
+        v-if="latest && isBonusStarEvent(latest)"
+        :size="13"
+        fill="currentColor"
+        class="evaluation-star-icon"
+        aria-label="Étoile"
+      />
+    </strong>
     <span
       class="evaluation-average"
       :aria-label="`Moyenne : ${average}`"
@@ -76,6 +99,7 @@ const displayMark = event => props.formatEvent && event ? props.formatEvent(even
   display: flex;
   justify-content: center;
   align-items: center;
+  gap: 0.25rem;
   flex: 0 0 auto;
   min-width: var(--mark-height);
   padding: 0 0.3rem;
@@ -87,6 +111,14 @@ const displayMark = event => props.formatEvent && event ? props.formatEvent(even
   border-radius: 0.35rem;
   box-sizing: border-box;
   font-size: 0.9rem;
+}
+.evaluation-mark--star {
+  border-color: var(--bonus-star-color, #f2cc60);
+  background: color-mix(in srgb, var(--bonus-star-color, #f2cc60) 14%, transparent);
+}
+.evaluation-star-icon {
+  color: var(--bonus-star-color, #f2cc60);
+  flex-shrink: 0;
 }
 .evaluation-latest {
   border-width: 2px;

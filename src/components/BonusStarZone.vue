@@ -1,13 +1,17 @@
 <script setup>
 import { Star } from "@lucide/vue";
+
+defineProps({
+  active: { type: Boolean, default: false },
+});
 </script>
 
 <template>
   <span
     class="bonus-star-zone"
+    :class="{ 'bonus-star-zone--active': active }"
     data-bonus-star
     role="img"
-    aria-disabled="true"
     aria-label="Attribuer une étoile — Dépasse les attentes"
     title="Attribuer une étoile — Dépasse les attentes"
     @pointerdown.stop
@@ -31,17 +35,17 @@ import { Star } from "@lucide/vue";
   gap: 6px;
   box-sizing: border-box;
   border-radius: 0 0 0 16px;
-  background: color-mix(in srgb, var(--text-muted) 12%, var(--surface));
-  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bonus-star-color, #f2cc60) 14%, var(--surface));
+  color: var(--bonus-star-color, #f2cc60);
   font-family: inherit;
   cursor: pointer;
   transition: background 120ms, color 120ms, box-shadow 120ms;
 }
-.bonus-star-zone:hover {
+.bonus-star-zone--active {
   width: min(100%, 180px);
   padding: 6px;
-  background: var(--text-primary, #282828);
-  color: var(--surface, #ffffff);
+  background: var(--bonus-star-color, #f2cc60);
+  color: #1f2328;
   box-shadow: inset 0 0 0 2px currentColor;
 }
 .bonus-star-zone svg {
@@ -51,7 +55,7 @@ import { Star } from "@lucide/vue";
   fill: transparent;
   transition: fill 120ms, transform 120ms;
 }
-.bonus-star-zone:hover svg {
+.bonus-star-zone--active svg {
   fill: currentColor;
   transform: scale(1.15);
 }
@@ -60,7 +64,7 @@ import { Star } from "@lucide/vue";
   white-space: normal;
   font: 600 11px/1.2 system-ui, sans-serif;
 }
-.bonus-star-zone:hover .bonus-star-label {
+.bonus-star-zone--active .bonus-star-label {
   display: block;
 }
 @media (prefers-reduced-motion: reduce) {

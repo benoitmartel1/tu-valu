@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reportPercentage, reportGradeLabel, reportEventLabel } from "../src/lib/reportGrades.js";
+import {
+  reportPercentage,
+  reportGradeLabel,
+  reportEventLabel,
+  BONUS_STAR_MARKER,
+  isBonusStarEvent,
+  formatEventComment,
+} from "../src/lib/reportGrades.js";
 const skill = { grading_mode: "numeric", scale: ["1", "2", "3", "4", "5"] };
 test("report conversion uses each observation's recorded scale", () => {
   assert.equal(reportPercentage({ level: "4" }, skill), 80);
@@ -63,4 +70,37 @@ test("report percentages round up for display without changing letter thresholds
   assert.equal(reportGradeLabel(50, "percent"), "50");
   assert.equal(reportGradeLabel(110, "percent"), "110");
   assert.equal(reportGradeLabel(83.333333, "letter"), "B+");
+});
+
+test("category observations format +/- signs and preserve plain labels", () => {
+  const catSkill = { grading_mode: "category", scale: ["Respect", "Effort"] };
+  assert.equal(reportEventLabel({ level: "Respect", criterion: "+1" }, catSkill, "original"), "Respect +");
+  assert.equal(reportEventLabel({ level: "Respect", criterion: "-1" }, catSkill, "percent"), "Respect −");
+  assert.equal(reportEventLabel({ level: "Effort", criterion: "+1" }, catSkill, "letter"), "Effort +");
+  assert.equal(reportEventLabel({ level: "Acquis" }, catSkill, "letter"), "Acquis");
+  assert.equal(reportEventLabel({ level: "+1", criterion: "Respect" }, catSkill, "original"), "Respect +");
+});
+
+test("bonus star marker scores as 110% (A+) across numeric, letter, and rubric scales", () => {
+  const starEvent = { level: "5", comment: BONUS_STAR_MARKER };
+  assert.equal(isBonusStarEvent(starEvent), true);
+  assert.equal(isBonusStarEvent({ level: "5", comment: "Bon travail" }), false);
+  assert.equal(formatEventComment(starEvent), "");
+  assert.equal(formatEventComment({ level: "5", comment: "Bon travail" }), "Bon travail");
+
+  assert.equal(reportPercentage(starEvent, skill), 110);
+  assert.equal(reportEventLabel(starEvent, skill, "letter"), "A+");
+  assert.equal(reportEventLabel(starEvent, skill, "percent"), "110");
+
+  const zeroNine = { grading_mode: "numeric", scale: Array.from({ length: 10 }, (_, i) => String(i)) };
+  assert.equal(reportPercentage({ level: "9", comment: BONUS_STAR_MARKER }, zeroNine), 110);
+  assert.equal(reportEventLabel({ level: "9", comment: BONUS_STAR_MARKER }, zeroNine, "letter"), "A+");
+
+  const letters = { grading_mode: "letter", scale: ["D", "C", "B", "A"] };
+  assert.equal(reportPercentage({ level: "A", comment: BONUS_STAR_MARKER }, letters), 110);
+  assert.equal(reportEventLabel({ level: "A", comment: BONUS_STAR_MARKER }, letters, "letter"), "A+");
+
+  const rubric = { grading_mode: "rubric", scale: ["-3", "0", "3"] };
+  assert.equal(reportPercentage({ level: "3", comment: BONUS_STAR_MARKER }, rubric), 110);
+  assert.equal(reportEventLabel({ level: "3", comment: BONUS_STAR_MARKER }, rubric, "percent"), "110");
 });

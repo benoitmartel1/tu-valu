@@ -150,6 +150,32 @@ function getTeamColor(teamId) {
             <span>Niveau d’habileté</span>
           </label>
           <label
+            class="settings-option"
+            :class="{ active: sortBy === 'genderMF' }"
+          >
+            <input
+              type="radio"
+              name="sortBy"
+              value="genderMF"
+              :checked="sortBy === 'genderMF'"
+              @change="$emit('update:sortBy', 'genderMF')"
+            />
+            <span>M / F</span>
+          </label>
+          <label
+            class="settings-option"
+            :class="{ active: sortBy === 'genderFM' }"
+          >
+            <input
+              type="radio"
+              name="sortBy"
+              value="genderFM"
+              :checked="sortBy === 'genderFM'"
+              @change="$emit('update:sortBy', 'genderFM')"
+            />
+            <span>F / M</span>
+          </label>
+          <label
             v-if="teamsActive && teams.length > 0"
             class="settings-option"
             :class="{ active: sortBy === 'team' }"

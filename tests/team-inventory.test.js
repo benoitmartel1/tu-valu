@@ -10,7 +10,9 @@ import {
 import {
   computeClassNumbersByClass,
   compareStudents,
+  normalizeEventScore,
 } from "../src/lib/studentOrder.js";
+import { BONUS_STAR_MARKER } from "../src/lib/reportGrades.js";
 
 test("team color encoding keeps pure CSS hex on decode and preserves metadata", () => {
   const encoded = encodeTeamColor("#FF0000", {
@@ -141,4 +143,47 @@ test("computeClassNumbersByClass recalculates 1..N per class even with Loi 25 tr
     sorted.map((s) => s.id),
     ["leila", "justine", "eliana", "henri"],
   );
+});
+
+test("bonus star outranks max regular score in normalizeEventScore and ability sort", () => {
+  const skill = { grading_mode: "numeric", scale: ["1", "2", "3", "4", "5"] };
+  const regularMax = normalizeEventScore({ level: "5" }, skill);
+  const starredMax = normalizeEventScore({ level: "5", comment: BONUS_STAR_MARKER }, skill);
+  assert.equal(regularMax, 1);
+  assert.equal(starredMax, 1.15);
+
+  const sReg = { id: "reg", firstname: "Alice", lastname: "A", class_id: "101" };
+  const sStar = { id: "star", firstname: "Bob", lastname: "B", class_id: "101" };
+  const sorted = [sReg, sStar].sort((a, b) =>
+    compareStudents(a, b, {
+      sortBy: "ability",
+      evalScoreMap: { reg: regularMax, star: starredMax },
+    }),
+  );
+  assert.deepEqual(
+    sorted.map((s) => s.id),
+    ["star", "reg"],
+  );
+});
+
+test("compareStudents supports genderMF and genderFM sorting preserving #classe and placing unstated last", () => {
+  const classes = [{ id: "101", name: "101" }];
+  const students = [
+    { id: "f1", firstname: "Chloé", lastname: "A", gender: "F", class_id: "101", class_ids: ["101"], class_numbers: { "101": "01" } },
+    { id: "m1", firstname: "Bob", lastname: "B", gender: "M", class_id: "101", class_ids: ["101"], class_numbers: { "101": "02" } },
+    { id: "o1", firstname: "Alex", lastname: "C", gender: null, class_id: "101", class_ids: ["101"], class_numbers: { "101": "03" } },
+    { id: "f2", firstname: "Dana", lastname: "D", gender: "F", class_id: "101", class_ids: ["101"], class_numbers: { "101": "04" } },
+    { id: "m2", firstname: "Éric", lastname: "E", gender: "M", class_id: "101", class_ids: ["101"], class_numbers: { "101": "05" } },
+  ];
+  const classNumbersByClass = computeClassNumbersByClass(students, classes);
+
+  const mf = [...students].sort((a, b) =>
+    compareStudents(a, b, { sortBy: "genderMF", classNumbersByClass, contextClassId: "101" }),
+  );
+  assert.deepEqual(mf.map((s) => s.id), ["m1", "m2", "f1", "f2", "o1"]);
+
+  const fm = [...students].sort((a, b) =>
+    compareStudents(a, b, { sortBy: "genderFM", classNumbersByClass, contextClassId: "101" }),
+  );
+  assert.deepEqual(fm.map((s) => s.id), ["f1", "f2", "m1", "m2", "o1"]);
 });
